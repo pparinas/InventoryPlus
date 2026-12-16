@@ -12,6 +12,7 @@ namespace InventoryPlus.Pages
     public partial class Reports : ComponentBase, IDisposable
     {
         [Inject] public InventoryService Inventory { get; set; } = default!;
+        [Inject] public ShopService Shop { get; set; } = default!;
         [Inject] public SettingsService AppSettings { get; set; } = default!;
         [Inject] public ToastService Toast { get; set; } = default!;
         [Inject] public IJSRuntime JS { get; set; } = default!;
@@ -44,9 +45,7 @@ namespace InventoryPlus.Pages
         protected DateTime? stockDateFilter = null;
         protected HashSet<string> openSections = new() { "sales" };
 
-        // Receipt
-        protected bool showReceipt = false;
-        protected Sale? receiptSale = null;
+        protected TransactionActions actions = default!;
 
         // Pagination
         protected int salesPage = 1;
@@ -66,12 +65,6 @@ namespace InventoryPlus.Pages
         }
 
         private void HandleStateChanged() => InvokeAsync(StateHasChanged);
-
-        protected void PrintSaleReceipt(Sale sale)
-        {
-            receiptSale = sale;
-            showReceipt = true;
-        }
 
         public void Dispose()
         {
@@ -189,10 +182,10 @@ namespace InventoryPlus.Pages
         {
             if (!AppSettings.IsPro) return;
             var sb = new StringBuilder();
-            sb.AppendLine("Date,Product,Qty,PaymentMethod,Amount,Tax,Profit");
+            sb.AppendLine("Receipt,Date,Product,Qty,PaymentMethod,Amount,Tax,Profit,Customer,Cashier,Voided");
             foreach (var s in FilteredSales.OrderByDescending(s => s.Date))
             {
-                sb.AppendLine($"{s.Date:yyyy-MM-dd HH:mm},{EscapeCsv(s.ProductName)},{s.QuantitySold},{s.PaymentMethod},{s.TotalAmount:F2},{s.TaxAmount:F2},{s.ProfitAmount:F2}");
+                sb.AppendLine($"{s.ReceiptNo},{s.Date.ToLocalTime():yyyy-MM-dd HH:mm},{EscapeCsv(s.ProductName)},{s.QuantitySold},{s.PaymentMethod},{s.TotalAmount:F2},{s.TaxAmount:F2},{s.ProfitAmount:F2},{EscapeCsv(s.CustomerName)},{EscapeCsv(s.CashierName)},{s.IsVoided}");
             }
 
             if (AppSettings.ShowOpexTab && FilteredOpex.Any())
@@ -211,110 +204,5 @@ namespace InventoryPlus.Pages
         private static string EscapeCsv(string val) =>
             val.Contains(',') || val.Contains('"') ? $"\"{val.Replace("\"", "\"\"")}\"" : val;
 
-        // ── Edit / Void Sales ──────────────────────────────────────────────
-
-        protected bool showPinPrompt;
-        protected bool showEditSaleModal;
-        protected bool showVoidConfirm;
-        protected Sale? editingSale;
-        protected Sale? voidingSale;
-        protected int editQty;
-        protected string editPaymentMethod = "Cash";
-        protected string editDiscountType = "None";
-        protected double editDiscountAmount;
-        private Action? _pendingPinAction;
-
-        protected void StartEditSale(Sale sale)
-        {
-            if (AppSettings.IsPinRequired(PinScope.Reports))
-            {
-                _pendingPinAction = () =>
-                {
-                    DoOpenEditSale(sale);
-                    StateHasChanged();
-                };
-                showPinPrompt = true;
-            }
-            else
-            {
-                DoOpenEditSale(sale);
-            }
-        }
-
-        private void DoOpenEditSale(Sale sale)
-        {
-            editingSale = sale;
-            editQty = sale.QuantitySold;
-            editPaymentMethod = sale.PaymentMethod;
-            editDiscountType = sale.DiscountType;
-            editDiscountAmount = sale.DiscountAmount;
-            showEditSaleModal = true;
-        }
-
-        protected async Task SaveEditSale()
-        {
-            if (editingSale == null) return;
-
-            editingSale.QuantitySold = editQty;
-            editingSale.PaymentMethod = editPaymentMethod;
-            editingSale.DiscountType = editDiscountType;
-            editingSale.DiscountAmount = editDiscountAmount;
-
-            try
-            {
-                await Inventory.UpdateSaleAsync(editingSale);
-                Toast.Show("Sale updated successfully!");
-            }
-            catch (Exception ex)
-            {
-                Toast.Show($"Failed to update sale: {ex.Message}", "error");
-            }
-
-            showEditSaleModal = false;
-            editingSale = null;
-        }
-
-        protected void StartVoidSale(Sale sale)
-        {
-            if (AppSettings.IsPinRequired(PinScope.Reports))
-            {
-                _pendingPinAction = () =>
-                {
-                    voidingSale = sale;
-                    showVoidConfirm = true;
-                    StateHasChanged();
-                };
-                showPinPrompt = true;
-            }
-            else
-            {
-                voidingSale = sale;
-                showVoidConfirm = true;
-            }
-        }
-
-        protected async Task ConfirmVoidSale()
-        {
-            if (voidingSale == null) return;
-
-            try
-            {
-                await Inventory.VoidSaleAsync(voidingSale);
-                Toast.Show("Sale voided. Stock restored.", "info");
-            }
-            catch (Exception ex)
-            {
-                Toast.Show($"Failed to void sale: {ex.Message}", "error");
-            }
-
-            showVoidConfirm = false;
-            voidingSale = null;
-        }
-
-        protected void OnPinVerified()
-        {
-            _pendingPinAction?.Invoke();
-            _pendingPinAction = null;
-        }
     }
 }

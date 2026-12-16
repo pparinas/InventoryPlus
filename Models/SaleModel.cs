@@ -51,6 +51,31 @@ namespace InventoryPlus.Models
         public double DiscountAmount { get; set; }
 
         [Column("discount_type")]
-        public string DiscountType { get; set; } = "None"; // "None", "Percentage", "Fixed"
+        public string DiscountType { get; set; } = "None"; // cart-level input: "None", "Percentage", "Fixed"
+
+        /// <summary>All lines of one cart share this. Null on sales made before transactions existed.</summary>
+        [Column("transaction_id")]
+        public Guid? TransactionId { get; set; }
+
+        /// <summary>Null until the server assigns it (old sales, or a sale still waiting to sync).</summary>
+        [Column("receipt_no")]
+        public int? ReceiptNo { get; set; }
+
+        [Column("unit_price")]
+        public double? UnitPrice { get; set; }
+
+        [Column("cashier_name")]
+        public string CashierName { get; set; } = string.Empty;
+
+        /// <summary>Set on return lines: the sale line being returned. Return lines have negative quantity and amounts.</summary>
+        [Column("refund_of")]
+        public Guid? RefundOf { get; set; }
+
+        /// <summary>Groups lines into one receipt; old single-line sales are their own transaction.</summary>
+        [JsonIgnore]
+        public Guid TxKey => TransactionId ?? Guid;
+
+        [JsonIgnore]
+        public bool IsRefund => QuantitySold < 0;
     }
 }

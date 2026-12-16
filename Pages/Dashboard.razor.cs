@@ -73,7 +73,7 @@ namespace InventoryPlus.Pages
             new("all", AppSettings.IsPro ? "All" : "All 🔒", !AppSettings.IsPro),
         };
 
-        protected int ActiveTransactionCount => ActiveFilteredSales.Count();
+        protected int ActiveTransactionCount => ActiveFilteredSales.Where(s => !s.IsRefund).Select(s => s.TxKey).Distinct().Count();
 
         protected double AvgSale => ActiveTransactionCount > 0 ? FilteredRevenue / ActiveTransactionCount : 0;
 

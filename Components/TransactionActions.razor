@@ -1,0 +1,157 @@
+@* One per page. Pages call ShowReceipt / StartReturn / StartEdit / StartVoid through @ref. *@
+@inject InventoryService Inventory
+@inject ShopService Shop
+@inject SettingsService AppSettings
+@inject ToastService Toast
+@inject Microsoft.JSInterop.IJSRuntime JS
+
+@if (receiptLines != null)
+{
+    <Receipt IsVisible="true" Lines="receiptLines" OnClose="() => receiptLines = null" />
+}
+
+<AppModal IsOpen="returnLines != null" IsOpenChanged="@(v => { if (!v) returnLines = null; })">
+    <Header><h5>Return items</h5></Header>
+    <Content>
+        @if (returnLines != null)
+        {
+            <p style="font-size:11px;color:var(--fg3);margin-bottom:8px">
+                Refunds go back by the original payment method (@returnLines.First().Line.PaymentMethod).
+            </p>
+            @foreach (var r in returnLines)
+            {
+                var left = r.Line.QuantitySold - Inventory.ReturnedQty(r.Line);
+                <div class="cart-item" style="margin-bottom:5px">
+                    <div class="cart-item-name">
+                        @r.Line.ProductName
+                        <div style="font-size:9px;color:var(--fg3)">Sold @r.Line.QuantitySold · can return @left</div>
+                    </div>
+                    <input class="form-control" type="number" min="0" max="@left" style="width:70px"
+                           value="@r.Qty" @onchange="e => r.Qty = Math.Clamp(int.TryParse(e.Value?.ToString(), out var q) ? q : 0, 0, left)" />
+                </div>
+            }
+            <label style="display:flex;gap:6px;align-items:center;font-size:12px;margin-top:8px">
+                <input type="checkbox" @bind="restock" /> Put returned items back in stock
+            </label>
+        }
+    </Content>
+    <Footer>
+        <button class="btn btn-ghost" @onclick="() => returnLines = null">Cancel</button>
+        <button class="btn btn-primary" disabled="@(busy || returnLines?.Sum(r => r.Qty) is null or 0)" @onclick="ConfirmReturn">Refund</button>
+    </Footer>
+</AppModal>
+
+<AppModal IsOpen="editSale != null" IsOpenChanged="@(v => { if (!v) editSale = null; })" Size="Small">
+    <Header><h5>Change payment method</h5></Header>
+    <Content>
+        <select class="form-control" @bind="editMethod">
+            @foreach (var m in PaymentMethods) { <option value="@m">@m</option> }
+        </select>
+        @if (editMethod == "Utang" && string.IsNullOrWhiteSpace(editSale?.CustomerName))
+        {
+            <div style="font-size:11px;color:var(--red);margin-top:6px">Utang needs a customer name on the sale.</div>
+        }
+    </Content>
+    <Footer>
+        <button class="btn btn-ghost" @onclick="() => editSale = null">Cancel</button>
+        <button class="btn btn-primary" disabled="@(busy || (editMethod == "Utang" && string.IsNullOrWhiteSpace(editSale?.CustomerName)))" @onclick="ConfirmEdit">Save</button>
+    </Footer>
+</AppModal>
+
+<ConfirmDialog IsVisible="voidSale != null" Title="Void receipt?"
+               Message="Every item on this receipt will be voided and their stock put back."
+               Icon="fa-solid fa-ban" ConfirmButtonClass="btn-danger"
+               OnConfirm="ConfirmVoid" OnCancel="() => voidSale = null" />
+
+<PinPrompt IsVisible="showPin" IsVisibleChanged="@(v => showPin = v)" Title="Enter PIN to continue" OnVerified="OnPinVerified" />
+
+@code {
+    [Parameter] public PinScope Scope { get; set; } = PinScope.Sales;
+
+    public static readonly string[] PaymentMethods = { "Cash", "GCash", "Utang" };
+
+    private class ReturnRow { public Sale Line = default!; public int Qty; }
+
+    private List<Sale>? receiptLines;
+    private List<ReturnRow>? returnLines;
+    private bool restock = true;
+    private Sale? editSale;
+    private string editMethod = "Cash";
+    private Sale? voidSale;
+    private bool showPin, busy;
+    private Action? afterPin;
+
+    public void ShowReceipt(Sale s, List<Sale>? lines = null)
+    {
+        receiptLines = lines ?? Inventory.TransactionLines(s);
+        StateHasChanged();
+    }
+
+    public void StartReturn(Sale s) => Gate(() =>
+    {
+        returnLines = Inventory.TransactionLines(s)
+            .Where(l => !l.IsVoided && !l.IsRefund && l.QuantitySold - Inventory.ReturnedQty(l) > 0)
+            .Select(l => new ReturnRow { Line = l }).ToList();
+        if (returnLines.Count == 0) { returnLines = null; Toast.Show("Everything on this receipt was already returned.", "info"); }
+        restock = true;
+    });
+
+    public void StartEdit(Sale s) => Gate(() => { editSale = s; editMethod = s.PaymentMethod; });
+
+    public void StartVoid(Sale s) => Gate(() => voidSale = s);
+
+    private void Gate(Action open)
+    {
+        if (AppSettings.IsPinRequired(Scope)) { afterPin = open; showPin = true; }
+        else open();
+        StateHasChanged();
+    }
+
+    private void OnPinVerified()
+    {
+        afterPin?.Invoke();
+        afterPin = null;
+        StateHasChanged();
+    }
+
+    private async Task ConfirmReturn()
+    {
+        if (returnLines == null) return;
+        busy = true;
+        try
+        {
+            var refund = await Inventory.RecordReturnAsync(returnLines.Select(r => (r.Line, r.Qty)).ToList(), restock, Shop.CurrentCashierName, JS);
+            returnLines = null;
+            if (refund == null) { Toast.Show("Nothing to return.", "info"); return; }
+            Toast.Show($"Refunded ₱{AppSettings.FormatPrice(-refund.Sum(l => l.TotalAmount))}", "success");
+            receiptLines = refund;
+        }
+        catch (Exception ex) { Toast.Show($"Return failed: {ex.Message}", "error"); }
+        finally { busy = false; }
+    }
+
+    private async Task ConfirmEdit()
+    {
+        if (editSale == null) return;
+        busy = true;
+        try
+        {
+            await Inventory.SetTransactionPaymentAsync(editSale, editMethod, JS);
+            Toast.Show("Payment method updated.", "success");
+        }
+        catch (Exception ex) { Toast.Show(ex.Message, "error"); }
+        finally { busy = false; editSale = null; }
+    }
+
+    private async Task ConfirmVoid()
+    {
+        if (voidSale == null) return;
+        try
+        {
+            await Inventory.VoidTransactionAsync(voidSale, JS);
+            Toast.Show("Receipt voided. Stock restored.", "info");
+        }
+        catch (Exception ex) { Toast.Show(ex.Message, "error"); }
+        finally { voidSale = null; }
+    }
+}

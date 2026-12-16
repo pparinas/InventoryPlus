@@ -16,6 +16,8 @@ namespace InventoryPlus.Layout
         [Inject] public SettingsService AppSettings { get; set; } = default!;
         [Inject] public InventoryService Inventory { get; set; } = default!;
         [Inject] public OrderService Orders { get; set; } = default!;
+        [Inject] public ShopService Shop { get; set; } = default!;
+        [Inject] public StaffService Staff { get; set; } = default!;
         [Inject] public Client Supabase { get; set; } = default!;
         [Inject] public AuthenticationStateProvider AuthStateProvider { get; set; } = default!;
 
@@ -205,7 +207,9 @@ namespace InventoryPlus.Layout
                     ? Inventory.LoadAsync(safeUserId, JSRuntime)
                     : Task.CompletedTask;
                 var loadOrdersTask = Orders.LoadAsync(safeUserId, JSRuntime);
-                await Task.WhenAll(loadSettingsTask, loadInventoryTask, loadOrdersTask);
+                var loadShopTask = Shop.LoadAsync(safeUserId, JSRuntime);
+                var loadStaffTask = Staff.LoadAsync(safeUserId);
+                await Task.WhenAll(loadSettingsTask, loadInventoryTask, loadOrdersTask, loadShopTask, loadStaffTask);
 
                 // Global, page-independent: QR menu orders should notify the admin
                 // no matter which page they're on, not just while Sales is open.

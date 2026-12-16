@@ -1,0 +1,106 @@
+@* Add stock to an ingredient or a product without ingredients, with supplier and cost. *@
+@inject ShopService Shop
+@inject SettingsService AppSettings
+@inject ToastService Toast
+@inject Microsoft.JSInterop.IJSRuntime JS
+
+<AppModal IsOpen="Item != null" IsOpenChanged="@(async v => { if (!v) await Close(); })">
+    <Header><h5>Restock @Name</h5></Header>
+    <Content>
+        @if (Item != null)
+        {
+            <div style="font-size:11px;color:var(--fg3);margin-bottom:8px">
+                Now: @CurrentStock @Unit · cost ₱@AppSettings.FormatPrice(CurrentCost)/@Unit
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label class="form-label">Quantity added (@Unit)</label>
+                    <input class="form-control" type="number" step="0.01" min="0" inputmode="decimal" @bind="qtyInput" @bind:event="oninput" />
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Total paid (₱)</label>
+                    <input class="form-control" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0 if unknown" @bind="costInput" @bind:event="oninput" />
+                </div>
+            </div>
+            <div class="form-group">
+                <label class="form-label">Supplier</label>
+                <input class="form-control" list="restock-suppliers" placeholder="Optional" @bind="supplier" />
+                <datalist id="restock-suppliers">
+                    @foreach (var s in Shop.Suppliers) { <option value="@s"></option> }
+                </datalist>
+            </div>
+            <div class="form-group">
+                <input class="form-control" placeholder="Note (optional)" @bind="note" />
+            </div>
+            @if (Qty > 0)
+            {
+                <div style="font-size:11px;color:var(--fg2)">
+                    New stock: <strong>@(Math.Max(CurrentStock, 0) + Qty) @Unit</strong>
+                    @if (Cost > 0)
+                    {
+                        <span> · new average cost <strong>₱@AppSettings.FormatPrice(ShopService.NewAverageCost(CurrentStock, CurrentCost, Qty, Cost))/@Unit</strong></span>
+                    }
+                </div>
+            }
+
+            @if (Recent.Any())
+            {
+                <div style="font-size:10px;font-weight:700;color:var(--fg3);text-transform:uppercase;margin:12px 0 4px">Recent restocks</div>
+                @foreach (var p in Recent)
+                {
+                    <div class="cart-total-row" style="font-size:11px">
+                        <span>@p.Date.ToLocalTime().ToString("MMM dd") · @p.Quantity @Unit @(string.IsNullOrEmpty(p.Supplier) ? "" : $"from {p.Supplier}")</span>
+                        <span class="mono">₱@AppSettings.FormatPrice(p.TotalCost)</span>
+                    </div>
+                }
+            }
+        }
+    </Content>
+    <Footer>
+        <button class="btn btn-ghost" @onclick="Close">Cancel</button>
+        <button class="btn btn-primary" disabled="@(busy || Qty <= 0)" @onclick="Save"><i class="fa-solid fa-truck-ramp-box"></i> Add stock</button>
+    </Footer>
+</AppModal>
+
+@code {
+    /// <summary>An Ingredient or a Product; null hides the modal.</summary>
+    [Parameter] public object? Item { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+
+    private string qtyInput = "", costInput = "", supplier = "", note = "";
+    private bool busy;
+    private object? lastItem;
+
+    protected override void OnParametersSet()
+    {
+        if (Item != lastItem) { qtyInput = costInput = note = ""; lastItem = Item; }
+    }
+
+    private string Name => Item switch { Ingredient i => i.Name, Product p => p.Name, _ => "" };
+    private string Unit => Item is Ingredient i ? i.Unit : "pcs";
+    private double CurrentStock => Item switch { Ingredient i => i.Stock, Product p => p.StockCount, _ => 0 };
+    private double CurrentCost => Item switch { Ingredient i => i.CostPerUnit, Product p => p.CostPrice, _ => 0 };
+    private Guid ItemId => Item switch { Ingredient i => i.Guid, Product p => p.Guid, _ => Guid.Empty };
+    private IEnumerable<StockPurchase> Recent => Shop.Purchases.Where(p => p.ItemId == ItemId).Take(5);
+
+    private static double Parse(string s) =>
+        double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v) && v > 0 ? v : 0;
+    private double Qty => Parse(qtyInput);
+    private double Cost => Parse(costInput);
+
+    private async Task Close() => await OnClose.InvokeAsync();
+
+    private async Task Save()
+    {
+        if (Item == null || Qty <= 0) return;
+        busy = true;
+        try
+        {
+            await Shop.RestockAsync(Item, Qty, Cost, supplier, note, JS);
+            Toast.Show($"Added {Qty} {Unit} to {Name}.", "success");
+            await Close();
+        }
+        catch (Exception ex) { Toast.Show($"Restock failed: {ex.Message}", "error"); }
+        finally { busy = false; }
+    }
+}

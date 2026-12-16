@@ -53,7 +53,7 @@ else
               Value="@($"₱{AppSettings.FormatCurrency(FilteredProfit)}")" Label="Profit" />
     <StatCard Icon="fa-solid fa-receipt" IconClass="si-lime"
               Value="@ActiveTransactionCount.ToString()" Label="Transactions"
-              Sub="@($"{FilteredSales.Count()} total incl. voided")" />
+              Sub="@($"{FilteredSales.Select(s => s.TxKey).Distinct().Count()} total incl. voided")" />
     <StatCard Icon="fa-solid fa-scale-balanced" IconClass="si-cyan"
               Value="@($"₱{AppSettings.FormatCurrency(AvgSale)}")" Label="Avg Sale" />
     <StatCard Icon="fa-solid fa-triangle-exclamation" IconClass="si-red"

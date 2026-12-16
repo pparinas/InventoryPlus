@@ -1,0 +1,63 @@
+@implements IDisposable
+@inject ShopService Shop
+@inject ToastService Toast
+@inject Microsoft.JSInterop.IJSRuntime JS
+
+<div class="card card-p">
+    <div class="card-title">Cashiers</div>
+    <div class="settings-row-desc" style="margin-bottom:8px">
+        Each cashier signs in at the POS with their own 4-digit PIN, and their name is saved on every sale and register count.
+        With no cashiers added, the POS works as before.
+    </div>
+
+    @if (Shop.LoadError != null)
+    {
+        <div style="font-size:11px;color:var(--amber)">Needs the database update in <code>.specs/2026-12-17-pos-transactions-migration.sql</code>.</div>
+    }
+    else
+    {
+        @foreach (var c in Shop.Cashiers)
+        {
+            <div class="cart-item" style="margin-bottom:5px">
+                <div class="cart-item-name"><i class="fa-solid fa-user" style="color:var(--fg3)"></i> @c.Name</div>
+                <button class="btn btn-danger btn-sm btn-icon" title="Remove" @onclick="() => Remove(c)"><i class="fa-solid fa-trash"></i></button>
+            </div>
+        }
+        <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+            <input class="form-control" style="flex:1;min-width:120px" placeholder="Name" @bind="name" />
+            <input class="form-control" style="width:110px" type="password" inputmode="numeric" maxlength="4" placeholder="4-digit PIN" @bind="pin" />
+            <button class="btn btn-ghost btn-sm" disabled="@busy" @onclick="Add"><i class="fa-solid fa-plus"></i> Add</button>
+        </div>
+    }
+</div>
+
+@code {
+    private string name = "", pin = "";
+    private bool busy;
+
+    protected override void OnInitialized() => Shop.OnStateChanged += Refresh;
+    private void Refresh() => InvokeAsync(StateHasChanged);
+    public void Dispose() => Shop.OnStateChanged -= Refresh;
+
+    private async Task Add()
+    {
+        if (string.IsNullOrWhiteSpace(name)) { Toast.Show("Enter a name.", "error"); return; }
+        if (pin.Length != 4 || !pin.All(char.IsDigit)) { Toast.Show("PIN must be 4 digits.", "error"); return; }
+        if (Shop.Cashiers.Any(c => c.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase))) { Toast.Show("That name is already used.", "error"); return; }
+        busy = true;
+        try
+        {
+            await Shop.AddCashierAsync(name, pin);
+            Toast.Show($"{name.Trim()} added.", "success");
+            name = pin = "";
+        }
+        catch (Exception ex) { Toast.Show($"Couldn't add cashier: {ex.Message}", "error"); }
+        finally { busy = false; }
+    }
+
+    private async Task Remove(Cashier c)
+    {
+        try { await Shop.RemoveCashierAsync(c, JS); Toast.Show($"{c.Name} removed.", "info"); }
+        catch (Exception ex) { Toast.Show($"Couldn't remove cashier: {ex.Message}", "error"); }
+    }
+}

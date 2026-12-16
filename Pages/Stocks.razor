@@ -75,6 +75,7 @@ else
                                 <span class="badge badge-amber">Low</span>
                             }
                             <span class="mono text-lime fw-700">₱@AppSettings.FormatCurrency(item.Stock * item.CostPerUnit)</span>
+                            <button class="btn btn-ghost btn-sm btn-icon" title="Restock" @onclick:stopPropagation="true" @onclick="() => restockItem = item"><i class="fa-solid fa-truck-ramp-box"></i></button>
                             <button class="btn btn-ghost btn-sm btn-icon" @onclick:stopPropagation="true" @onclick="() => Edit(item)"><i class="fa-solid fa-pen"></i></button>
                             <button class="btn btn-danger btn-sm btn-icon" @onclick:stopPropagation="true" @onclick="() => ConfirmDelete(item)"><i class="fa-solid fa-trash"></i></button>
                         </div>
@@ -206,6 +207,8 @@ else
     IsVisible="showPinPrompt"
     IsVisibleChanged="@((v) => showPinPrompt = v)"
     OnVerified="OnPinVerified" />
+
+<RestockModal Item="restockItem" OnClose="() => restockItem = null" />
 
 <InventoryPlus.Components.ImportStockModal
     IsVisible="showImportModal"

@@ -2,6 +2,7 @@
 @inject InventoryPlus.Services.OrderService Orders
 @inject InventoryPlus.Services.InventoryService Inventory
 @inject InventoryPlus.Services.ToastService Toast
+@inject InventoryPlus.Services.ShopService Shop
 @inject Microsoft.JSInterop.IJSRuntime JS
 
 <div class="section-gap fade-in">
@@ -89,7 +90,7 @@
 
     private async Task ConfirmPayment(InventoryPlus.Models.Order order, string method)
     {
-        var (success, failedItem) = await Orders.ConfirmPaymentAsync(order, method, Inventory, JS);
+        var (success, failedItem) = await Orders.ConfirmPaymentAsync(order, method, Inventory, JS, Shop.CurrentCashierName);
         if (success)
             Toast.Show($"Order #{order.OrderNumber} completed!");
         else

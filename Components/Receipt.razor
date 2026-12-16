@@ -1,5 +1,6 @@
 ﻿@inject Microsoft.JSInterop.IJSRuntime JS
 @inject SettingsService AppSettings
+@inject InventoryService Inventory
 
 <AppModal IsOpen="IsVisible" IsOpenChanged="@(async (v) => { if (!v) await Close(); })" Size="Large">
     <Header>
@@ -12,11 +13,22 @@
     <Content>
         <div class="receipt-paper" id="receipt-content">
             <div class="receipt-header-section">
-                <h2 class="receipt-business-name">@BusinessName</h2>
-                <p class="receipt-date">@SaleDate.ToString("MMM dd, yyyy hh:mm tt")</p>
-                @if (!string.IsNullOrEmpty(CustomerName))
+                <h2 class="receipt-business-name">@AppSettings.CompanyName</h2>
+                @if (IsRefund)
                 {
-                    <p class="receipt-customer">Customer: @CustomerName</p>
+                    <p class="receipt-customer" style="font-weight:700">RETURN / REFUND</p>
+                }
+                <p class="receipt-date">
+                    Receipt #@(First.ReceiptNo?.ToString() ?? (Inventory.IsPendingSync(First) ? "pending sync" : "—"))
+                    · @SaleDate.ToString("MMM dd, yyyy hh:mm tt")
+                </p>
+                @if (!string.IsNullOrEmpty(First.CashierName))
+                {
+                    <p class="receipt-customer">Cashier: @First.CashierName</p>
+                }
+                @if (!string.IsNullOrEmpty(First.CustomerName))
+                {
+                    <p class="receipt-customer">Customer: @First.CustomerName</p>
                 }
             </div>
 
@@ -31,12 +43,12 @@
                     </tr>
                 </thead>
                 <tbody>
-                    @foreach (var item in Items)
+                    @foreach (var line in Lines)
                     {
-                        <tr>
-                            <td>@item.Name</td>
-                            <td class="receipt-item-qty">@item.Quantity</td>
-                            <td class="receipt-item-price">₱@AppSettings.FormatPrice(item.UnitPrice * item.Quantity)</td>
+                        <tr style="@(line.IsVoided ? "text-decoration:line-through" : "")">
+                            <td>@line.ProductName</td>
+                            <td class="receipt-item-qty">@line.QuantitySold</td>
+                            <td class="receipt-item-price">₱@AppSettings.FormatPrice(UnitPrice(line) * line.QuantitySold)</td>
                         </tr>
                     }
                 </tbody>
@@ -53,16 +65,17 @@
                     <span>Tax</span>
                     <span>₱@AppSettings.FormatPrice(TaxTotal)</span>
                 </div>
-                @if (DiscountAmount > 0)
+                @if (Math.Abs(Discount) > 0.004)
                 {
+                    @* On a return the discount share goes back the other way, so it shows as + *@
                     <div class="receipt-row receipt-discount">
-                        <span>Discount @(DiscountType == "Percentage" ? $"({DiscountAmount}%)" : "")</span>
-                        <span>-₱@CalculatedDiscount.ToString("0.00")</span>
+                        <span>@(IsRefund ? "Discount share" : "Discount") @(!IsRefund && First.DiscountType == "Percentage" ? $"({First.DiscountAmount}%)" : "")</span>
+                        <span>@(Discount > 0 ? "-" : "+")₱@Math.Abs(Discount).ToString("0.00")</span>
                     </div>
                 }
                 <div class="receipt-divider"></div>
                 <div class="receipt-row receipt-total">
-                    <strong>Total</strong>
+                    <strong>@(IsRefund ? "Refund" : "Total")</strong>
                     <strong>₱@AppSettings.FormatPrice(Total)</strong>
                 </div>
             </div>
@@ -70,8 +83,13 @@
             <div class="receipt-divider"></div>
 
             <div class="receipt-payment">
-                <span>Payment: @PaymentMethod</span>
+                <span>Payment: @First.PaymentMethod</span>
             </div>
+            @if (CashReceived is double cash && cash > 0)
+            {
+                <div class="receipt-row"><span>Cash</span><span>₱@AppSettings.FormatPrice(cash)</span></div>
+                <div class="receipt-row"><span>Change</span><span>₱@AppSettings.FormatPrice(Math.Max(0, cash - Total))</span></div>
+            }
 
             <div class="receipt-footer">
                 <p>Thank you for your purchase!</p>
@@ -83,19 +101,24 @@
 
 @code {
     [Parameter] public bool IsVisible { get; set; }
-    [Parameter] public string BusinessName { get; set; } = "InventoryPlus";
-    [Parameter] public DateTime SaleDate { get; set; } = DateTime.Now;
-    [Parameter] public string CustomerName { get; set; } = string.Empty;
-    [Parameter] public List<ReceiptItem> Items { get; set; } = new();
-    [Parameter] public double Subtotal { get; set; }
-    [Parameter] public double TaxTotal { get; set; }
-    [Parameter] public double Total { get; set; }
-    [Parameter] public string PaymentMethod { get; set; } = "Cash";
-    [Parameter] public double DiscountAmount { get; set; }
-    [Parameter] public string DiscountType { get; set; } = "None";
+    /// <summary>The sale lines of one transaction.</summary>
+    [Parameter, EditorRequired] public List<Sale> Lines { get; set; } = new();
+    [Parameter] public double? CashReceived { get; set; }
     [Parameter] public EventCallback OnClose { get; set; }
 
-    private double CalculatedDiscount => DiscountType == "Percentage" ? (Subtotal + TaxTotal) * (DiscountAmount / 100.0) : DiscountAmount;
+    private Sale First => Lines.FirstOrDefault() ?? new Sale();
+    private bool IsRefund => Lines.Any(l => l.IsRefund);
+    private DateTime SaleDate => First.Date.ToLocalTime();
+    private IEnumerable<Sale> Counted => Lines.Where(l => !l.IsVoided);
+
+    // Older sales don't store a unit price; fall back to what was paid before tax.
+    private static double UnitPrice(Sale l) => l.UnitPrice
+        ?? (l.QuantitySold != 0 ? (l.TotalAmount - l.TaxAmount) / l.QuantitySold : 0);
+
+    private double Subtotal => Counted.Sum(l => UnitPrice(l) * l.QuantitySold);
+    private double TaxTotal => Counted.Sum(l => l.TaxAmount);
+    private double Total => Counted.Sum(l => l.TotalAmount);
+    private double Discount => Math.Round(Subtotal + TaxTotal - Total, 2);
     private bool isSharing = false;
 
     private async Task PrintReceipt()
@@ -121,11 +144,4 @@
     }
 
     private async Task Close() => await OnClose.InvokeAsync();
-
-    public class ReceiptItem
-    {
-        public string Name { get; set; } = string.Empty;
-        public int Quantity { get; set; }
-        public double UnitPrice { get; set; }
-    }
 }

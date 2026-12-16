@@ -53,10 +53,51 @@ else
 else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
 {
 <div class="section-gap fade-in">
+    @if (Shop.LoadError != null)
+    {
+        <div class="card card-p" style="border-color:var(--amber);font-size:12px">
+            <i class="fa-solid fa-triangle-exclamation" style="color:var(--amber)"></i>
+            Cashiers, register and utang need a database update. Run <code>.specs/2026-12-17-pos-transactions-migration.sql</code> in Supabase.
+        </div>
+    }
+    @if (Shop.Cashiers.Any() || Shop.LoadError == null || Inventory.PendingSyncCount > 0)
+    {
+    <div class="filter-bar" style="justify-content:space-between;font-size:12px">
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            @if (Shop.Cashiers.Any())
+            {
+                <button class="btn btn-ghost btn-sm" @onclick="() => showCashierModal = true">
+                    <i class="fa-solid fa-user"></i> @(Shop.CurrentCashier?.Name ?? "Choose cashier")
+                </button>
+            }
+            @if (Shop.LoadError == null)
+            {
+                @if (Shop.OpenShift is RegisterShift shift)
+                {
+                    <button class="btn btn-ghost btn-sm" @onclick="OpenCloseRegister">
+                        <i class="fa-solid fa-cash-register" style="color:var(--lime)"></i> Register open since @shift.OpenedAt.ToLocalTime().ToString("h:mm tt") · Close
+                    </button>
+                }
+                else
+                {
+                    <button class="btn btn-ghost btn-sm" @onclick="() => { openingCashInput = string.Empty; showOpenRegister = true; }">
+                        <i class="fa-solid fa-lock"></i> Register closed · Open
+                    </button>
+                }
+            }
+        </div>
+        @if (Inventory.PendingSyncCount > 0)
+        {
+            <span class="badge badge-amber" title="@Inventory.LastSyncError">
+                <i class="fa-solid fa-cloud-arrow-up"></i> @Inventory.PendingSyncCount sale(s) waiting to sync
+            </span>
+        }
+    </div>
+    }
     <div class="pos-grid">
         <div style="display:flex;flex-direction:column;gap:10px">
             <div class="filter-bar">
-                <input class="form-control search-input" placeholder="Search products…" @bind="searchQuery" @bind:event="oninput" />
+                <input class="form-control search-input" placeholder="Search or scan barcode…" @bind="searchQuery" @bind:event="oninput" @onkeydown="OnSearchKeyDown" />
                 <div class="pill-group">
                     <button class="pill @(selectedCategory == "All" ? "active" : "")" @onclick='() => selectedCategory = "All"'>All</button>
                     @foreach (var cat in Categories)
@@ -114,7 +155,7 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
                 </div>
 
                 <div class="form-group" style="margin-bottom:8px">
-                    <input class="form-control" placeholder="Customer name (optional)" @bind="customerName" />
+                    @CustomerInput
                 </div>
 
                 <div style="max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;margin-bottom:8px">
@@ -167,10 +208,8 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
 
                 <div class="form-group" style="margin-bottom:10px">
                     <label class="form-label">Payment</label>
-                    <div style="display:flex;gap:5px">
-                        <button class="pay-btn @(paymentMethod == "Cash" ? "active" : "")" @onclick='() => paymentMethod = "Cash"'>Cash</button>
-                        <button class="pay-btn @(paymentMethod == "GCash" ? "active" : "")" @onclick='() => paymentMethod = "GCash"'>GCash</button>
-                    </div>
+                    @PaymentButtons
+                    @if (paymentMethod == "Cash" && Cart.Any()) { @CashTendered }
                 </div>
 
                 <div style="padding:8px 0;border-top:1px solid var(--border)">
@@ -216,7 +255,7 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
 <!-- Mobile cart bottom sheet -->
 <BottomSheet @bind-IsOpen="showMobileCart" Title="@($"Cart ({Cart.Sum(c => c.Quantity)} items)")">
         <div style="margin-bottom:8px">
-            <input class="form-control" @bind="customerName" placeholder="Customer name (optional)" />
+            @CustomerInput
         </div>
 
         <div style="max-height:35vh;overflow-y:auto;display:flex;flex-direction:column;gap:5px">
@@ -251,14 +290,8 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
             </div>
         </div>
 
-        <div style="display:flex;gap:5px;margin-top:8px">
-            <button class="pay-btn @(paymentMethod == "Cash" ? "active" : "")" style="flex:1" @onclick='() => paymentMethod = "Cash"'>
-                <i class="fa-solid fa-money-bill-wave"></i> Cash
-            </button>
-            <button class="pay-btn @(paymentMethod == "GCash" ? "active" : "")" style="flex:1" @onclick='() => paymentMethod = "GCash"'>
-                <i class="fa-solid fa-mobile-screen-button"></i> GCash
-            </button>
-        </div>
+        <div style="margin-top:8px">@PaymentButtons</div>
+        @if (paymentMethod == "Cash" && Cart.Any()) { @CashTendered }
 
         <div style="padding:8px 0;border-top:1px solid var(--border);margin-top:8px">
             <div class="cart-total-row"><span>Subtotal</span><span class="mono">₱@AppSettings.FormatPrice(Subtotal)</span></div>
@@ -279,12 +312,9 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
 } @* end POS view *@
 
 <!-- Receipt -->
-@if (lastSaleItems != null)
+@if (lastSaleLines != null)
 {
-    <Receipt IsVisible="showReceipt" BusinessName="@AppSettings.CompanyName" SaleDate="@lastSaleDate" CustomerName="@lastCustomerName"
-             Items="@lastSaleItems" Subtotal="@lastSubtotal" TaxTotal="@lastTaxTotal" Total="@lastTotal"
-             PaymentMethod="@lastPaymentMethod" DiscountAmount="@lastDiscountAmount" DiscountType="@lastDiscountType"
-             OnClose="() => showReceipt = false" />
+    <Receipt IsVisible="showReceipt" Lines="lastSaleLines" CashReceived="lastCashReceived" OnClose="() => showReceipt = false" />
 }
 
 <!-- Confirm clear cart -->
@@ -305,28 +335,29 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
             }
         </div>
 
-        @if (HistorySales.Any())
+        @if (HistoryReceipts.Any())
         {
+            var counted = HistorySales.Where(s => !s.IsVoided).ToList();
             <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-bottom:12px">
                 <div class="stat-card" style="display:flex;flex-direction:row;align-items:center;gap:8px">
                     <div class="stat-card-icon si-lime"><i class="fa-solid fa-chart-line"></i></div>
                     <div>
-                        <div class="stat-card-value" style="font-size:14px">₱@AppSettings.FormatCurrency(HistorySales.Where(s => !s.IsVoided).Sum(s => s.TotalAmount))</div>
+                        <div class="stat-card-value" style="font-size:14px">₱@AppSettings.FormatCurrency(counted.Sum(s => s.TotalAmount))</div>
                         <div class="stat-card-label">Revenue</div>
                     </div>
                 </div>
                 <div class="stat-card" style="display:flex;flex-direction:row;align-items:center;gap:8px">
                     <div class="stat-card-icon si-green"><i class="fa-solid fa-money-bill-trend-up"></i></div>
                     <div>
-                        <div class="stat-card-value" style="font-size:14px">₱@AppSettings.FormatCurrency(HistorySales.Where(s => !s.IsVoided).Sum(s => s.ProfitAmount))</div>
+                        <div class="stat-card-value" style="font-size:14px">₱@AppSettings.FormatCurrency(counted.Sum(s => s.ProfitAmount))</div>
                         <div class="stat-card-label">Profit</div>
                     </div>
                 </div>
                 <div class="stat-card" style="display:flex;flex-direction:row;align-items:center;gap:8px">
                     <div class="stat-card-icon si-amber"><i class="fa-solid fa-receipt"></i></div>
                     <div>
-                        <div class="stat-card-value" style="font-size:14px">@HistorySales.Count()</div>
-                        <div class="stat-card-label">Sales</div>
+                        <div class="stat-card-value" style="font-size:14px">@HistoryReceipts.Count(r => !r.First().IsRefund)</div>
+                        <div class="stat-card-label">Receipts</div>
                     </div>
                 </div>
             </div>
@@ -334,31 +365,43 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
             <div class="table-wrap">
                 <table>
                     <thead>
-                        <tr><th>Date</th><th>Product</th><th>Qty</th><th>Method</th><th>Amount</th><th style="text-align:right">Actions</th></tr>
+                        <tr><th>Receipt</th><th>Date</th><th>Items</th><th>Method</th><th>Amount</th><th style="text-align:right">Actions</th></tr>
                     </thead>
                     <tbody>
-                        @foreach (var sale in HistorySales.OrderByDescending(s => s.Date).Skip((historyPage - 1) * HistoryPageSize).Take(HistoryPageSize))
+                        @foreach (var r in HistoryReceipts.Skip((historyPage - 1) * HistoryPageSize).Take(HistoryPageSize))
                         {
-                            <tr style="@(sale.IsVoided ? "opacity:0.5;text-decoration:line-through" : "")">
-                                <td style="font-size:11px">@sale.Date.ToLocalTime().ToString("MMM dd, h:mm tt")</td>
-                                <td style="font-weight:600">@sale.ProductName</td>
-                                <td>@sale.QuantitySold</td>
-                                <td><span class="badge @(sale.PaymentMethod == "GCash" ? "badge-lime" : "badge-gray")">@sale.PaymentMethod</span></td>
-                                <td class="mono text-lime" style="font-weight:700">₱@AppSettings.FormatCurrency(sale.TotalAmount)</td>
+                            var first = r.First();
+                            var voided = r.All(l => l.IsVoided);
+                            <tr style="@(voided ? "opacity:0.5;text-decoration:line-through" : "")">
+                                <td class="mono" style="font-size:11px">@(first.ReceiptNo is int n ? $"#{n}" : Inventory.IsPendingSync(first) ? "sync…" : "—")</td>
+                                <td style="font-size:11px">@first.Date.ToLocalTime().ToString("MMM dd, h:mm tt")</td>
+                                <td style="font-weight:600">
+                                    @if (first.IsRefund) { <span class="badge badge-red">Return</span> }
+                                    @string.Join(", ", r.Select(l => $"{l.ProductName} ×{Math.Abs(l.QuantitySold)}"))
+                                </td>
+                                <td><span class="badge @(first.PaymentMethod == "GCash" ? "badge-lime" : first.PaymentMethod == "Utang" ? "badge-amber" : "badge-gray")">@first.PaymentMethod</span></td>
+                                <td class="mono text-lime" style="font-weight:700">₱@AppSettings.FormatCurrency(r.Where(l => !l.IsVoided).Sum(l => l.TotalAmount))</td>
                                 <td>
                                     <div style="display:flex;gap:4px;justify-content:flex-end">
-                                        @if (!sale.IsVoided)
+                                        @if (voided)
                                         {
-                                            <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => PrintHistoryReceipt(sale)" title="Receipt"><i class="fa-solid fa-print"></i></button>
-                                            @if (sale.Date.ToLocalTime().Date == DateTime.Today)
-                                            {
-                                                <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => StartEditSale(sale)" title="Edit"><i class="fa-solid fa-pen"></i></button>
-                                                <button class="btn btn-danger btn-sm btn-icon" @onclick="() => StartVoidSale(sale)" title="Void"><i class="fa-solid fa-ban"></i></button>
-                                            }
+                                            <span class="badge badge-red">Voided</span>
                                         }
                                         else
                                         {
-                                            <span class="badge badge-red">Voided</span>
+                                            <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => actions.ShowReceipt(first)" title="Receipt"><i class="fa-solid fa-print"></i></button>
+                                            @if (Inventory.CanChange(first))
+                                            {
+                                                <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => actions.StartReturn(first)" title="Return items"><i class="fa-solid fa-rotate-left"></i></button>
+                                                @if (first.Date.ToLocalTime().Date == DateTime.Today)
+                                                {
+                                                    <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => actions.StartEdit(first)" title="Change payment"><i class="fa-solid fa-pen"></i></button>
+                                                    @if (Inventory.CanVoid(first))
+                                                    {
+                                                        <button class="btn btn-danger btn-sm btn-icon" @onclick="() => actions.StartVoid(first)" title="Void"><i class="fa-solid fa-ban"></i></button>
+                                                    }
+                                                }
+                                            }
                                         }
                                     </div>
                                 </td>
@@ -368,7 +411,7 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
                 </table>
             </div>
 
-            <PaginationBar Page="historyPage" PageSize="HistoryPageSize" TotalItems="HistorySales.Count()" OnPageChange="SetHistoryPage" />
+            <PaginationBar Page="historyPage" PageSize="HistoryPageSize" TotalItems="HistoryReceipts.Count" OnPageChange="SetHistoryPage" />
         }
         else
         {
@@ -377,6 +420,8 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
     </div>
 </div>
 }
+
+<TransactionActions @ref="actions" Scope="PinScope.Sales" />
 
 @* ── POS Mode: PIN prompt to enter ── *@
 <InventoryPlus.Components.PinPrompt
@@ -392,83 +437,108 @@ else if (!AppSettings.IsPosMode || AppSettings.PosActiveView == "pos")
     Title="Enter PIN to Exit POS Mode"
     OnVerified="OnExitPinVerified" />
 
-@* ── POS Mode: PIN prompt for edit/void ── *@
-<InventoryPlus.Components.PinPrompt
-    IsVisible="showActionPinPrompt"
-    IsVisibleChanged="@((v) => showActionPinPrompt = v)"
-    Title="Enter PIN to Continue"
-    OnVerified="OnActionPinVerified" />
-
-@* ── Edit Sale Modal ── *@
-<AppModal IsOpen="showEditSaleModal" IsOpenChanged="@((v) => { showEditSaleModal = v; })" Size="Large">
-    <Header>
-        <h5>Edit Sale</h5>
-    </Header>
+@* ── Cashier sign-in ── *@
+<AppModal IsOpen="showCashierModal" IsOpenChanged="@(v => showCashierModal = v)" Size="Small">
+    <Header><h5>Who's at the register?</h5></Header>
     <Content>
-        @if (editingSale != null)
-        {
-            <div class="form-group">
-                <label class="form-label">Product</label>
-                <input class="form-control" value="@editingSale.ProductName" readonly />
-            </div>
-            <div class="form-row">
-                <div class="form-group">
-                    <label class="form-label">Quantity</label>
-                    <input class="form-control" type="number" @bind="editQty" min="1" />
-                </div>
-                <div class="form-group">
-                    <label class="form-label">Payment Method</label>
-                    <select class="form-control" @bind="editPaymentMethod">
-                        <option value="Cash">Cash</option>
-                        <option value="GCash">GCash</option>
-                    </select>
-                </div>
-            </div>
-            <div class="form-row">
-                <div class="form-group">
-                    <label class="form-label">Discount Type</label>
-                    <select class="form-control" @bind="editDiscountType">
-                        <option value="None">None</option>
-                        <option value="Percentage">% Off</option>
-                        <option value="Fixed">₱ Fixed</option>
-                    </select>
-                </div>
-                <div class="form-group">
-                    @if (editDiscountType != "None")
-                    {
-                        <label class="form-label">Discount Amount</label>
-                        <input class="form-control" type="number" step="0.01" @bind="editDiscountAmount" />
-                    }
-                </div>
-            </div>
-        }
+        <select class="form-control" @bind="cashierPickId" style="margin-bottom:8px">
+            <option value="">Choose cashier…</option>
+            @foreach (var c in Shop.Cashiers) { <option value="@c.Guid">@c.Name</option> }
+        </select>
+        <input class="form-control" type="password" inputmode="numeric" maxlength="4" placeholder="4-digit PIN"
+               @bind="cashierPin" @bind:event="oninput" @onkeydown="@(e => e.Key == "Enter" ? SignInCashier() : Task.CompletedTask)" />
+        @if (!string.IsNullOrEmpty(cashierError)) { <div style="font-size:11px;color:var(--red);margin-top:6px">@cashierError</div> }
     </Content>
     <Footer>
-        <button class="btn btn-ghost" @onclick="() => showEditSaleModal = false">Cancel</button>
-        <button class="btn btn-primary" @onclick="SaveEditSale">Save Changes</button>
+        @if (Shop.CurrentCashier != null)
+        {
+            <button class="btn btn-ghost" @onclick="SignOutCashier">Sign out @Shop.CurrentCashier.Name</button>
+        }
+        <button class="btn btn-primary" @onclick="SignInCashier">Sign in</button>
     </Footer>
 </AppModal>
 
-@* ── Void Sale Confirm ── *@
-<InventoryPlus.Components.ConfirmDialog
-    IsVisible="showVoidConfirm"
-    Title="Void Sale"
-    Message="Are you sure you want to void this sale? Stock will be restored."
-    Icon="fa-solid fa-ban"
-    ConfirmButtonClass="btn-danger"
-    OnConfirm="ConfirmVoidSale"
-    OnCancel="() => showVoidConfirm = false" />
+@* ── Open register ── *@
+<AppModal IsOpen="showOpenRegister" IsOpenChanged="@(v => showOpenRegister = v)" Size="Small">
+    <Header><h5>Open register</h5></Header>
+    <Content>
+        <label class="form-label">Starting cash in the drawer</label>
+        <input class="form-control" type="number" step="0.01" min="0" inputmode="decimal" placeholder="e.g. 1000" @bind="openingCashInput" @bind:event="oninput" />
+    </Content>
+    <Footer>
+        <button class="btn btn-ghost" @onclick="() => showOpenRegister = false">Cancel</button>
+        <button class="btn btn-primary" @onclick="OpenRegister">Open</button>
+    </Footer>
+</AppModal>
 
-@* ── History Receipt ── *@
-@if (historyReceiptSale != null)
-{
-    <Receipt IsVisible="showHistoryReceipt" BusinessName="@AppSettings.CompanyName" SaleDate="@historyReceiptSale.Date"
-             CustomerName="@historyReceiptSale.CustomerName"
-             Items="@(new List<Receipt.ReceiptItem> { new() { Name = historyReceiptSale.ProductName, Quantity = historyReceiptSale.QuantitySold, UnitPrice = (historyReceiptSale.TotalAmount - historyReceiptSale.TaxAmount) / historyReceiptSale.QuantitySold } })"
-             Subtotal="@(historyReceiptSale.TotalAmount - historyReceiptSale.TaxAmount)" TaxTotal="@historyReceiptSale.TaxAmount" Total="@historyReceiptSale.TotalAmount"
-             PaymentMethod="@historyReceiptSale.PaymentMethod" DiscountAmount="@historyReceiptSale.DiscountAmount" DiscountType="@historyReceiptSale.DiscountType"
-             OnClose="() => { showHistoryReceipt = false; historyReceiptSale = null; }" />
-}
+@* ── Close register ── *@
+<AppModal IsOpen="closingSummary != null" IsOpenChanged="@(v => { if (!v) closingSummary = null; })">
+    <Header><h5>Close register</h5></Header>
+    <Content>
+        @if (closingSummary != null)
+        {
+            <div class="cart-total-row"><span>Starting cash</span><span class="mono">₱@AppSettings.FormatPrice(closingSummary.OpeningCash)</span></div>
+            <div class="cart-total-row"><span>Cash sales (after refunds)</span><span class="mono">₱@AppSettings.FormatPrice(closingSummary.CashSales)</span></div>
+            <div class="cart-total-row"><span>Utang paid in cash</span><span class="mono">₱@AppSettings.FormatPrice(closingSummary.CashUtangPayments)</span></div>
+            <div class="cart-total-row grand"><span>Expected in drawer</span><span class="mono">₱@AppSettings.FormatPrice(closingSummary.Expected)</span></div>
+            <div style="font-size:11px;color:var(--fg3);margin:8px 0">
+                @closingSummary.Receipts receipt(s) ·
+                @string.Join(" · ", closingSummary.ByMethod.Select(m => $"{m.Key} ₱{AppSettings.FormatPrice(m.Value)}"))
+            </div>
+            <label class="form-label">Cash counted</label>
+            <input class="form-control" type="number" step="0.01" min="0" inputmode="decimal" @bind="countedCashInput" @bind:event="oninput" />
+            @if (ParseMoney(countedCashInput) is double counted)
+            {
+                var diff = Math.Round(counted - closingSummary.Expected, 2);
+                <div class="cart-total-row" style="margin-top:6px;font-weight:700;color:@(diff == 0 ? "var(--lime)" : "var(--red)")">
+                    <span>@(diff == 0 ? "Balanced" : diff > 0 ? "Over" : "Short")</span><span class="mono">₱@AppSettings.FormatPrice(Math.Abs(diff))</span>
+                </div>
+            }
+            <textarea class="form-control" rows="2" style="margin-top:8px;font-size:11px" placeholder="Note (optional)" @bind="closingNote"></textarea>
+        }
+    </Content>
+    <Footer>
+        <button class="btn btn-ghost" @onclick="() => closingSummary = null">Cancel</button>
+        <button class="btn btn-primary" disabled="@(ParseMoney(countedCashInput) == null)" @onclick="CloseRegister">Close register</button>
+    </Footer>
+</AppModal>
 
 @code {
+    private RenderFragment CustomerInput => @<div>
+        <input class="form-control" list="pos-customers" placeholder="@(paymentMethod == "Utang" ? "Customer name (required for utang)" : "Customer name (optional)")"
+               @bind="customerName" @bind:event="oninput" />
+        <datalist id="pos-customers">
+            @foreach (var n in Shop.KnownCustomers) { <option value="@n"></option> }
+        </datalist>
+        @if (!string.IsNullOrWhiteSpace(customerName) && Shop.BalanceOf(customerName) is var owed && owed > 0)
+        {
+            <div style="font-size:10px;color:var(--amber);margin-top:3px"><i class="fa-solid fa-book"></i> Utang balance: ₱@AppSettings.FormatPrice(owed)</div>
+        }
+    </div>;
+
+    private RenderFragment PaymentButtons => @<div style="display:flex;gap:5px">
+        @foreach (var m in TransactionActions.PaymentMethods)
+        {
+            <button class="pay-btn @(paymentMethod == m ? "active" : "")" @onclick="() => paymentMethod = m">@m</button>
+        }
+    </div>;
+
+    private RenderFragment CashTendered => @<div class="form-group" style="margin:8px 0">
+        <label class="form-label">Cash Received</label>
+        <input class="form-control" type="number" step="0.01" min="0" inputmode="decimal" placeholder="Amount paid"
+               @bind="cashInput" @bind:event="oninput" />
+        <div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:5px">
+            @foreach (var amt in CashSuggestions)
+            {
+                <button type="button" class="pay-btn @(cashPaid == amt ? "active" : "")" style="flex:0 0 auto;padding:4px 8px" @onclick="() => cashInput = amt.ToString(System.Globalization.CultureInfo.InvariantCulture)">₱@AppSettings.FormatPrice(amt)</button>
+            }
+        </div>
+        @if (cashPaid.HasValue)
+        {
+            <div class="cart-total-row" style="margin-top:6px;font-weight:700;color:@(Change < 0 ? "var(--red)" : "var(--lime)")">
+                <span>@(Change < 0 ? "Short" : "Change")</span>
+                <span class="mono">₱@AppSettings.FormatPrice(Math.Abs(Change))</span>
+            </div>
+        }
+    </div>;
 }

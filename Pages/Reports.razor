@@ -52,7 +52,7 @@ else
         </div>
         <div class="stat-card">
             <div class="stat-card-icon si-amber"><i class="fa-solid fa-receipt"></i></div>
-            <div class="stat-card-value">@FilteredSales.Count()</div>
+            <div class="stat-card-value">@ActiveFilteredSales.Where(s => !s.IsRefund).Select(s => s.TxKey).Distinct().Count()</div>
             <div class="stat-card-label">Transactions</div>
         </div>
         <div class="stat-card">
@@ -77,25 +77,36 @@ else
             {
                 <div class="table-wrap">
                     <table>
-                        <thead><tr><th>ID</th><th>Date</th><th>Product</th><th>Qty</th><th>Method</th><th>Amount</th><th>Profit</th><th style="text-align:right">Actions</th></tr></thead>
+                        <thead><tr><th>Receipt</th><th>Date</th><th>Product</th><th>Qty</th><th>Method</th><th>Amount</th><th>Profit</th><th style="text-align:right">Actions</th></tr></thead>
                         <tbody>
                             @foreach (var sale in FilteredSales.OrderByDescending(s => s.Date).Skip((salesPage - 1) * PageSize).Take(PageSize))
                             {
                                 <tr style="@(sale.IsVoided ? "opacity:.5;text-decoration:line-through" : "")">
-                                    <td class="mono" style="font-size:10px;color:var(--fg3)">@sale.Guid.ToString()[..8]</td>
-                                    <td style="font-size:10px;color:var(--fg3)">@sale.Date.ToString("MMM dd, h:mm tt")</td>
-                                    <td style="font-weight:600">@sale.ProductName</td>
+                                    <td class="mono" style="font-size:10px;color:var(--fg3)">@(sale.ReceiptNo is int n ? $"#{n}" : Inventory.IsPendingSync(sale) ? "sync…" : sale.Guid.ToString()[..8])</td>
+                                    <td style="font-size:10px;color:var(--fg3)">@sale.Date.ToLocalTime().ToString("MMM dd, h:mm tt")</td>
+                                    <td style="font-weight:600">
+                                        @if (sale.IsRefund) { <span class="badge badge-red">Return</span> }
+                                        @sale.ProductName
+                                        @if (!string.IsNullOrEmpty(sale.CashierName)) { <div style="font-size:9px;color:var(--fg3);font-weight:400">by @sale.CashierName</div> }
+                                    </td>
                                     <td>@sale.QuantitySold</td>
-                                    <td><span class="badge @(sale.PaymentMethod == "GCash" ? "badge-lime" : "badge-gray")">@sale.PaymentMethod</span></td>
+                                    <td><span class="badge @(sale.PaymentMethod == "GCash" ? "badge-lime" : sale.PaymentMethod == "Utang" ? "badge-amber" : "badge-gray")">@sale.PaymentMethod</span></td>
                                     <td class="mono text-lime" style="font-weight:700">₱@AppSettings.FormatCurrency(sale.TotalAmount)</td>
                                     <td class="mono" style="color:var(--cyan);font-size:11px">₱@AppSettings.FormatCurrency(sale.ProfitAmount)</td>
                                     <td>
                                         <div style="display:flex;gap:3px;justify-content:flex-end">
                                             @if (!sale.IsVoided)
                                             {
-                                                <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => PrintSaleReceipt(sale)" title="Receipt"><i class="fa-solid fa-print"></i></button>
-                                                <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => StartEditSale(sale)" title="Edit"><i class="fa-solid fa-pen"></i></button>
-                                                <button class="btn btn-danger btn-sm btn-icon" @onclick="() => StartVoidSale(sale)" title="Void"><i class="fa-solid fa-ban"></i></button>
+                                                <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => actions.ShowReceipt(sale)" title="Receipt"><i class="fa-solid fa-print"></i></button>
+                                                @if (Inventory.CanChange(sale))
+                                                {
+                                                    <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => actions.StartReturn(sale)" title="Return items"><i class="fa-solid fa-rotate-left"></i></button>
+                                                    <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => actions.StartEdit(sale)" title="Change payment"><i class="fa-solid fa-pen"></i></button>
+                                                    @if (Inventory.CanVoid(sale))
+                                                    {
+                                                        <button class="btn btn-danger btn-sm btn-icon" @onclick="() => actions.StartVoid(sale)" title="Void receipt"><i class="fa-solid fa-ban"></i></button>
+                                                    }
+                                                }
                                             }
                                             else
                                             {
@@ -114,6 +125,39 @@ else
             {
                 <InventoryPlus.Components.EmptyState Icon="fa-solid fa-receipt" Title="No sales" Message="No transactions for the selected period." />
             }
+        </div>
+        }
+    </div>
+    }
+
+    @* ── Register counts ── *@
+    @if (Shop.Shifts.Any(s => s.ClosedAt != null))
+    {
+    <div class="card" style="overflow:hidden">
+        <div style="padding:12px 16px;border-bottom:@(openSections.Contains("register") ? "1px solid var(--border)" : "none");display:flex;justify-content:space-between;align-items:center;cursor:pointer" @onclick='() => ToggleSection("register")'>
+            <div style="display:flex;align-items:center;gap:7px;font-size:12px;font-weight:700;color:var(--fg)"><i class="fa-solid fa-cash-register" style="color:var(--lime);font-size:11px"></i> Register Counts</div>
+            <i class="fa-solid fa-chevron-@(openSections.Contains("register") ? "up" : "down")" style="font-size:10px;color:var(--fg3)"></i>
+        </div>
+        @if (openSections.Contains("register"))
+        {
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th>Opened</th><th>Closed</th><th>Cashier</th><th>Expected</th><th>Counted</th><th>Over / Short</th></tr></thead>
+                <tbody>
+                    @foreach (var s in Shop.Shifts.Where(s => s.ClosedAt != null).Take(30))
+                    {
+                        var diff = Math.Round((s.CountedCash ?? 0) - (s.ExpectedCash ?? 0), 2);
+                        <tr title="@s.Note">
+                            <td style="font-size:10px">@s.OpenedAt.ToLocalTime().ToString("MMM dd, h:mm tt")</td>
+                            <td style="font-size:10px">@s.ClosedAt?.ToLocalTime().ToString("MMM dd, h:mm tt")</td>
+                            <td>@s.CashierName</td>
+                            <td class="mono">₱@AppSettings.FormatCurrency(s.ExpectedCash ?? 0)</td>
+                            <td class="mono">₱@AppSettings.FormatCurrency(s.CountedCash ?? 0)</td>
+                            <td class="mono" style="font-weight:700;color:@(diff == 0 ? "var(--lime)" : "var(--red)")">@(diff == 0 ? "Balanced" : $"{(diff > 0 ? "+" : "−")}₱{AppSettings.FormatCurrency(Math.Abs(diff))}")</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
         </div>
         }
     </div>
@@ -385,79 +429,6 @@ else
     }
 </div>
 
-@* ── Edit Sale Modal ── *@
-<AppModal IsOpen="showEditSaleModal" IsOpenChanged="@((v) => { showEditSaleModal = v; })" Size="Large">
-    <Header>
-        <h5>Edit Sale</h5>
-    </Header>
-    <Content>
-        @if (editingSale != null)
-        {
-            <div class="form-group">
-                <label class="form-label">Product</label>
-                <input class="form-control" value="@editingSale.ProductName" readonly />
-            </div>
-            <div class="form-row">
-                <div class="form-group">
-                    <label class="form-label">Quantity</label>
-                    <input class="form-control" type="number" @bind="editQty" min="1" />
-                </div>
-                <div class="form-group">
-                    <label class="form-label">Payment Method</label>
-                    <select class="form-control" @bind="editPaymentMethod">
-                        <option value="Cash">Cash</option>
-                        <option value="GCash">GCash</option>
-                    </select>
-                </div>
-            </div>
-            <div class="form-row">
-                <div class="form-group">
-                    <label class="form-label">Discount Type</label>
-                    <select class="form-control" @bind="editDiscountType">
-                        <option value="None">None</option>
-                        <option value="Percentage">% Off</option>
-                        <option value="Fixed">₱ Fixed</option>
-                    </select>
-                </div>
-                <div class="form-group">
-                    @if (editDiscountType != "None")
-                    {
-                        <label class="form-label">Discount Amount</label>
-                        <input class="form-control" type="number" step="0.01" @bind="editDiscountAmount" />
-                    }
-                </div>
-            </div>
-        }
-    </Content>
-    <Footer>
-        <button class="btn btn-ghost" @onclick="() => showEditSaleModal = false">Cancel</button>
-        <button class="btn btn-primary" @onclick="SaveEditSale">Save Changes</button>
-    </Footer>
-</AppModal>
-
-@* ── Receipt Modal ── *@
-@if (receiptSale != null)
-{
-    <Receipt IsVisible="showReceipt" BusinessName="@AppSettings.CompanyName" SaleDate="@receiptSale.Date"
-             CustomerName="@receiptSale.CustomerName"
-             Items="@(new List<Receipt.ReceiptItem> { new() { Name = receiptSale.ProductName, Quantity = receiptSale.QuantitySold, UnitPrice = (receiptSale.TotalAmount - receiptSale.TaxAmount) / receiptSale.QuantitySold } })"
-             Subtotal="@(receiptSale.TotalAmount - receiptSale.TaxAmount)" TaxTotal="@receiptSale.TaxAmount" Total="@receiptSale.TotalAmount"
-             PaymentMethod="@receiptSale.PaymentMethod" DiscountAmount="@receiptSale.DiscountAmount" DiscountType="@receiptSale.DiscountType"
-             OnClose="() => { showReceipt = false; receiptSale = null; }" />
-}
-
-<InventoryPlus.Components.ConfirmDialog
-    IsVisible="showVoidConfirm"
-    Title="Void Sale"
-    Message="@($"Are you sure you want to void this sale? Stock will be restored.")"
-    Icon="fa-solid fa-ban"
-    ConfirmButtonClass="btn-danger"
-    OnConfirm="ConfirmVoidSale"
-    OnCancel="() => showVoidConfirm = false" />
-
-<InventoryPlus.Components.PinPrompt
-    IsVisible="showPinPrompt"
-    IsVisibleChanged="@((v) => showPinPrompt = v)"
-    OnVerified="OnPinVerified" />
+<TransactionActions @ref="actions" Scope="PinScope.Reports" />
 
 } @* end else (non-guest) *@

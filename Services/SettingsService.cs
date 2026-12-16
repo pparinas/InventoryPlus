@@ -178,7 +178,8 @@ namespace InventoryPlus.Services
             NotifyStateChanged();
         }
 
-        private static string HashPin(string pin)
+        // ponytail: unsalted SHA-256 of a 4-digit PIN is guessable offline; fine as a till lock, not as a password
+        public static string HashPin(string pin)
         {
             var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(pin));
             return Convert.ToHexStringLower(bytes);
