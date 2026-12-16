@@ -1,0 +1,99 @@
+@* "What's new" pop-up. In the main layout it opens once per new release after login.
+   With Manual="true" (Settings) it renders the on/off row and a button to open it. *@
+@inject Microsoft.JSInterop.IJSRuntime JS
+
+@if (Manual)
+{
+    <div class="settings-row" style="border-bottom: none;">
+        <div>
+            <div class="settings-row-label">What's New</div>
+            <div class="settings-row-desc">
+                Show the latest updates once after each new release.
+                <a href="" @onclick="Open" @onclick:preventDefault style="margin-left:4px">See what's new</a>
+            </div>
+        </div>
+        <div class="toggle @(enabled ? "on" : "")" @onclick="Toggle">
+            <div class="toggle-knob"></div>
+        </div>
+    </div>
+}
+
+<AppModal IsOpen="isOpen" IsOpenChanged="@(async v => { if (!v) await Close(); })">
+    <Header><h5><i class="fa-solid fa-gift" style="color:var(--lime);margin-right:6px"></i>What's new · @Latest.Title</h5></Header>
+    <Content>
+        @foreach (var (icon, title, text) in Latest.Items)
+        {
+            <div style="display:flex;gap:10px;margin-bottom:12px">
+                <i class="@icon" style="color:var(--lime);width:18px;text-align:center;margin-top:2px"></i>
+                <div>
+                    <div style="font-weight:700;font-size:13px">@title</div>
+                    <div style="font-size:12px;color:var(--fg2)">@text</div>
+                </div>
+            </div>
+        }
+    </Content>
+    <Footer>
+        @if (!Manual)
+        {
+            <label style="display:flex;gap:6px;align-items:center;font-size:11px;color:var(--fg3);margin-right:auto">
+                <input type="checkbox" checked="@(!enabled)" @onchange="e => SetEnabled(!(bool)e.Value!)" /> Don't show these again
+            </label>
+        }
+        <button class="btn btn-primary" @onclick="Close">Got it</button>
+    </Footer>
+</AppModal>
+
+@code {
+    [Parameter] public bool Manual { get; set; }
+
+    private record Release(string Version, string Title, (string Icon, string Title, string Text)[] Items);
+
+    // Add a new Release at the top for each update; changing Version makes it show again once.
+    private static readonly Release Latest = new("2026-12-17", "December 2026", new[]
+    {
+        ("fa-solid fa-receipt", "Receipts with numbers", "Each sale gets a receipt number, shows every item, the cashier, and the cash received and change."),
+        ("fa-solid fa-rotate-left", "Returns and refunds", "Return some or all items from any receipt and choose whether they go back into stock."),
+        ("fa-solid fa-cloud-arrow-up", "Sell without internet", "Sales made offline are kept on the device and sent automatically when you're back online."),
+        ("fa-solid fa-user", "Cashiers", "Add cashiers with their own PIN in Settings. Their name is saved on every sale."),
+        ("fa-solid fa-cash-register", "Open and close the register", "Count the drawer at closing and see right away if you're over or short."),
+        ("fa-solid fa-book", "Utang", "Sell on credit, see who owes what, and record payments on the new Utang page."),
+        ("fa-solid fa-user-clock", "Staff and salaries", "Mark full and half days on a calendar. Pay adds up from each person's daily rate and goes into OPEX."),
+        ("fa-solid fa-barcode", "Barcodes", "Add a barcode to a product and scan it at the POS to add it to the cart."),
+        ("fa-solid fa-truck-ramp-box", "Restocking", "Record what you bought, from which supplier, and for how much. Costs update automatically."),
+    });
+
+    private const string OffKey = "whatsnew_off";
+    private const string SeenKey = "whatsnew_seen";
+
+    private bool isOpen, enabled = true;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            enabled = await JS.InvokeAsync<string?>("localStorage.getItem", OffKey) != "1";
+            if (!Manual && enabled && await JS.InvokeAsync<string?>("localStorage.getItem", SeenKey) != Latest.Version)
+                isOpen = true;
+            StateHasChanged();
+        }
+        catch { /* storage unavailable: just don't show it */ }
+    }
+
+    public void Open() { isOpen = true; StateHasChanged(); }
+
+    private async Task Close()
+    {
+        isOpen = false;
+        await JS.InvokeVoidAsync("localStorage.setItem", SeenKey, Latest.Version);
+    }
+
+    private Task Toggle() => SetEnabled(!enabled);
+
+    private async Task SetEnabled(bool on)
+    {
+        enabled = on;
+        if (on) await JS.InvokeVoidAsync("localStorage.removeItem", OffKey);
+        else await JS.InvokeVoidAsync("localStorage.setItem", OffKey, "1");
+    }
+}

@@ -14,6 +14,7 @@ namespace InventoryPlus.Pages
         [Inject] public Microsoft.JSInterop.IJSRuntime JS { get; set; } = default!;
         protected bool showModal;
         protected bool showImportModal;
+        protected Ingredient? restockItem;
         protected bool isEditing;
         protected Ingredient currentIngredient = new();
         protected int _page = 1;

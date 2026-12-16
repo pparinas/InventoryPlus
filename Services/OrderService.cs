@@ -166,29 +166,25 @@ namespace InventoryPlus.Services
         }
 
         /// <summary>
-        /// Records each order item as a normal Sale via the existing stock-aware
-        /// path, then marks the order completed. Stops at the first item that
-        /// fails (e.g. stock changed concurrently) and leaves the order pending
-        /// with the remaining items intact -- no partial silent completion.
+        /// Records the whole order as one sale transaction, then marks it completed.
+        /// If any item is missing or out of stock nothing is recorded and the order
+        /// stays pending -- no partial silent completion.
         /// </summary>
         public async Task<(bool success, string? failedItemName)> ConfirmPaymentAsync(
-            Order order, string paymentMethod, InventoryService inventory, IJSRuntime? js = null)
+            Order order, string paymentMethod, InventoryService inventory, IJSRuntime? js = null, string cashierName = "")
         {
+            var cart = new List<(Product, int)>();
             foreach (var item in order.Items)
             {
                 var product = inventory.ActiveProducts.FirstOrDefault(p => p.Guid == item.ProductId);
-                if (product == null)
-                {
+                if (product == null || product.AvailableCount < order.Items.Where(i => i.ProductId == item.ProductId).Sum(i => i.Quantity))
                     return (false, item.ProductName);
-                }
-                var sale = await inventory.RecordSaleAsync(
-                    product, item.Quantity, note: $"Order #{order.OrderNumber}",
-                    paymentMethod: paymentMethod, customerName: order.CustomerName, js: js);
-                if (sale == null)
-                {
-                    return (false, item.ProductName);
-                }
+                cart.Add((product, item.Quantity));
             }
+
+            var sale = await inventory.RecordCartAsync(cart,
+                new InventoryService.CartInfo(paymentMethod, order.CustomerName, $"Order #{order.OrderNumber}", "None", 0, cashierName), js);
+            if (sale == null) return (false, order.Items.FirstOrDefault()?.ProductName);
 
             order.Status = "completed";
             await _supabase.From<Order>().Upsert(order);

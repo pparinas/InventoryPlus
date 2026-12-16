@@ -1,0 +1,201 @@
+@page "/staff"
+<PageTitle>Staff | @AppSettings.CompanyName</PageTitle>
+
+<div class="section-gap fade-in">
+    <div class="page-header">
+        <div>
+            <h1>Staff</h1>
+            <p>Mark the days each person worked. Pay adds up from their daily rate.</p>
+        </div>
+        <div class="page-header-right">
+            <button class="btn btn-ghost btn-sm" @onclick="() => month = month.AddMonths(-1)" title="Previous month"><i class="fa-solid fa-chevron-left"></i></button>
+            <span style="font-weight:700;min-width:120px;text-align:center">@month.ToString("MMMM yyyy")</span>
+            <button class="btn btn-ghost btn-sm" @onclick="() => month = month.AddMonths(1)" title="Next month"><i class="fa-solid fa-chevron-right"></i></button>
+            <button class="btn btn-primary btn-sm" @onclick="OpenEmployees"><i class="fa-solid fa-user-plus"></i> Employees</button>
+        </div>
+    </div>
+
+    @if (StaffSvc.LoadError != null)
+    {
+        <div class="card card-p" style="font-size:12px">
+            <i class="fa-solid fa-triangle-exclamation" style="color:var(--amber)"></i>
+            Needs a database update: run <code>.specs/2026-12-17-staff-payroll-migration.sql</code> in Supabase.
+        </div>
+    }
+    else if (!StaffSvc.Employees.Any())
+    {
+        <EmptyState Icon="fa-solid fa-user-clock" Title="No employees yet" Message="Add your helper and their daily rate to start marking days."
+                    ActionText="Add employee" ActionIcon="fa-solid fa-user-plus" OnAction="OpenEmployees" />
+    }
+    else
+    {
+        @* Legend *@
+        <div class="card card-p" style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:11px">
+            <span><span style="font-size:13px">●</span> Full day</span>
+            <span><span style="font-size:13px">◐</span> Half day (half the rate)</span>
+            <span><i class="fa-solid fa-check"></i> Paid</span>
+            <span style="color:var(--fg3)">|</span>
+            @foreach (var e in StaffSvc.Employees)
+            {
+                <span style="display:inline-flex;align-items:center;gap:4px">
+                    <span style="width:10px;height:10px;border-radius:3px;background:@ColorOf(e)"></span>@e.Name
+                </span>
+            }
+        </div>
+
+        @* Calendar *@
+        <div class="card" style="padding:8px;overflow-x:auto">
+            <div style="display:grid;grid-template-columns:repeat(7,minmax(44px,1fr));gap:4px;min-width:320px">
+                @foreach (var d in new[] { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" })
+                {
+                    <div style="font-size:10px;font-weight:700;color:var(--fg3);text-align:center;text-transform:uppercase">@d</div>
+                }
+                @for (int i = 0; i < (int)month.DayOfWeek; i++)
+                {
+                    <div></div>
+                }
+                @for (var day = month; day.Month == month.Month; day = day.AddDays(1))
+                {
+                    var date = day;
+                    var isToday = date == DateTime.Today;
+                    <div @onclick="() => openDay = date"
+                         style="min-height:64px;border:1px solid @(isToday ? "var(--lime)" : "var(--border)");border-radius:var(--radius-sm);padding:3px;cursor:pointer;background:var(--bg2);overflow:hidden">
+                        <div style="font-size:10px;font-weight:700;color:@(isToday ? "var(--lime)" : "var(--fg3)")">@date.Day</div>
+                        @foreach (var e in StaffSvc.Employees)
+                        {
+                            if (StaffSvc.DayFor(e.Guid, date) is WorkDay w)
+                            {
+                                <div title="@($"{e.Name}: {(w.Kind == "half" ? "half day" : "full day")} ₱{AppSettings.FormatPrice(w.Amount)}{(w.IsPaid ? " (paid)" : "")}")"
+                                     style="font-size:9px;line-height:1.3;margin-top:2px;padding:1px 3px;border-radius:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fff;background:@ColorOf(e);opacity:@(w.IsPaid ? ".55" : "1")">
+                                    @(w.Kind == "half" ? "◐" : "●") @e.Name
+                                    @if (w.IsPaid) { <i class="fa-solid fa-check" style="font-size:8px"></i> }
+                                </div>
+                            }
+                        }
+                    </div>
+                }
+            </div>
+        </div>
+
+        @* Totals *@
+        <div class="card" style="overflow:hidden">
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr><th>Employee</th><th>Daily rate</th><th>Full</th><th>Half</th><th>@month.ToString("MMM") pay</th><th>Unpaid (all)</th><th style="text-align:right"></th></tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var e in StaffSvc.Employees)
+                        {
+                            var inMonth = MonthDays(e).ToList();
+                            var unpaid = StaffSvc.UnpaidDays(e.Guid, DateTime.Today).Sum(d => d.Amount);
+                            <tr>
+                                <td style="font-weight:600"><span style="display:inline-block;width:9px;height:9px;border-radius:3px;background:@ColorOf(e);margin-right:5px"></span>@e.Name</td>
+                                <td class="mono">₱@AppSettings.FormatPrice(e.DailyRate)</td>
+                                <td>@inMonth.Count(d => d.Kind == "full")</td>
+                                <td>@inMonth.Count(d => d.Kind == "half")</td>
+                                <td class="mono" style="font-weight:700">₱@AppSettings.FormatPrice(inMonth.Sum(d => d.Amount))</td>
+                                <td class="mono @(unpaid > 0 ? "text-red" : "text-lime")" style="font-weight:700">₱@AppSettings.FormatPrice(unpaid)</td>
+                                <td style="text-align:right">
+                                    @if (unpaid > 0)
+                                    {
+                                        <button class="btn btn-primary btn-sm" @onclick="() => payEmployee = e"><i class="fa-solid fa-money-bill-wave"></i> Pay</button>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                        <tr>
+                            <td colspan="4" style="text-align:right;font-weight:700">Month total</td>
+                            <td class="mono" style="font-weight:700">₱@AppSettings.FormatPrice(StaffSvc.Employees.Sum(e => MonthDays(e).Sum(d => d.Amount)))</td>
+                            <td class="mono" style="font-weight:700">₱@AppSettings.FormatPrice(StaffSvc.Employees.Sum(e => StaffSvc.UnpaidDays(e.Guid, DateTime.Today).Sum(d => d.Amount)))</td>
+                            <td></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    }
+</div>
+
+@* ── Mark a day ── *@
+<AppModal IsOpen="openDay != null" IsOpenChanged="@(v => { if (!v) openDay = null; })" Size="Small">
+    <Header><h5>@openDay?.ToString("dddd, MMM d")</h5></Header>
+    <Content>
+        @if (openDay is DateTime day)
+        {
+            @foreach (var e in StaffSvc.Employees)
+            {
+                var w = StaffSvc.DayFor(e.Guid, day);
+                <div style="margin-bottom:10px">
+                    <div style="font-size:12px;font-weight:600;margin-bottom:4px">
+                        <span style="display:inline-block;width:9px;height:9px;border-radius:3px;background:@ColorOf(e);margin-right:5px"></span>@e.Name
+                        @if (w?.IsPaid == true)
+                        {
+                            <span class="badge badge-green" style="margin-left:4px">Paid ₱@AppSettings.FormatPrice(w.Amount)</span>
+                        }
+                    </div>
+                    <div style="display:flex;gap:5px">
+                        @foreach (var (kind, label) in new (string?, string)[] { ("full", "● Full"), ("half", "◐ Half"), (null, "Off") })
+                        {
+                            var k = kind;
+                            <button class="pay-btn @(w?.Kind == k ? "active" : "")" disabled="@(busy || w?.IsPaid == true)" @onclick="() => SetDay(e, day, k)">
+                                @label
+                                @if (k != null) { <span style="font-weight:400"> ₱@AppSettings.FormatPrice(WorkDay.AmountFor(k, w?.Rate ?? e.DailyRate))</span> }
+                            </button>
+                        }
+                    </div>
+                </div>
+            }
+        }
+    </Content>
+    <Footer><button class="btn btn-primary" @onclick="() => openDay = null">Done</button></Footer>
+</AppModal>
+
+@* ── Pay ── *@
+<AppModal IsOpen="payEmployee != null" IsOpenChanged="@(v => { if (!v) payEmployee = null; })" Size="Small">
+    <Header><h5>Pay @payEmployee?.Name</h5></Header>
+    <Content>
+        @if (payEmployee != null)
+        {
+            var days = StaffSvc.UnpaidDays(payEmployee.Guid, DateTime.Today).ToList();
+            <div class="cart-total-row"><span>Full days</span><span>@days.Count(d => d.Kind == "full")</span></div>
+            <div class="cart-total-row"><span>Half days</span><span>@days.Count(d => d.Kind == "half")</span></div>
+            @if (days.Any())
+            {
+                <div class="cart-total-row"><span>Period</span><span>@days[0].Date.ToString("MMM d") – @days[^1].Date.ToString("MMM d")</span></div>
+            }
+            <div class="cart-total-row grand"><span>To pay</span><span class="mono">₱@AppSettings.FormatPrice(days.Sum(d => d.Amount))</span></div>
+            <p style="font-size:11px;color:var(--fg3);margin-top:8px">
+                These days get marked paid and can't be changed after. The amount is added to OPEX as a Salaries expense, so it comes off your profit in Reports.
+            </p>
+        }
+    </Content>
+    <Footer>
+        <button class="btn btn-ghost" @onclick="() => payEmployee = null">Cancel</button>
+        <button class="btn btn-primary" disabled="@busy" @onclick="ConfirmPay"><i class="fa-solid fa-check"></i> Mark as paid</button>
+    </Footer>
+</AppModal>
+
+@* ── Employees ── *@
+<AppModal IsOpen="showEmployees" IsOpenChanged="@(v => showEmployees = v)">
+    <Header><h5>Employees</h5></Header>
+    <Content>
+        @foreach (var e in editing)
+        {
+            <div style="display:flex;gap:6px;margin-bottom:6px;align-items:center">
+                <span style="width:10px;height:10px;border-radius:3px;flex-shrink:0;background:@(e.Original != null ? ColorOf(e.Original) : "var(--fg3)")"></span>
+                <input class="form-control" style="flex:1" placeholder="Name" @bind="e.Name" />
+                <input class="form-control" style="width:110px" type="number" step="0.01" min="0" placeholder="₱ per day" @bind="e.Rate" />
+                <button class="btn btn-ghost btn-sm btn-icon" title="Save" disabled="@busy" @onclick="() => SaveEmployee(e)"><i class="fa-solid fa-floppy-disk"></i></button>
+                @if (e.Original != null)
+                {
+                    <button class="btn btn-danger btn-sm btn-icon" title="Remove" disabled="@busy" @onclick="() => RemoveEmployee(e)"><i class="fa-solid fa-trash"></i></button>
+                }
+            </div>
+        }
+        <button class="btn btn-ghost btn-sm" @onclick="() => editing.Add(new EmployeeRow())"><i class="fa-solid fa-plus"></i> Add employee</button>
+        <p style="font-size:11px;color:var(--fg3);margin-top:8px">
+            Daily rate is the pay for a full day; a half day pays half. Changing a rate only affects days you mark from now on.
+        </p>
+    </Content>
+</AppModal>

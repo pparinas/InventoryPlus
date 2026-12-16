@@ -15,6 +15,7 @@ namespace InventoryPlus.Pages
         [Inject] public ToastService Toast { get; set; } = default!;
         [Inject] public Microsoft.JSInterop.IJSRuntime JS { get; set; } = default!;
         protected bool showModal;
+        protected Product? restockItem;
         protected bool isEditing;
         protected bool isUploading;
         protected IBrowserFile? pendingImageFile;
@@ -119,6 +120,8 @@ namespace InventoryPlus.Pages
                 HasIngredients = AppSettings.ShowInventoryTab && item.HasIngredients,
                 StockCount = item.StockCount,
                 ShowOnMenu = item.ShowOnMenu,
+                Barcode = item.Barcode,
+                CostPrice = item.CostPrice,
                 RequiredIngredients = item.RequiredIngredients.Select(r => new ProductIngredient
                 {
                     IngredientId = r.IngredientId,
@@ -162,6 +165,8 @@ namespace InventoryPlus.Pages
                 HasIngredients = item.HasIngredients,
                 StockCount = item.StockCount,
                 ShowOnMenu = item.ShowOnMenu,
+                Barcode = "", // a copy must not share the barcode
+                CostPrice = item.CostPrice,
                 RequiredIngredients = item.RequiredIngredients.Select(r => new ProductIngredient
                 {
                     Guid = Guid.NewGuid(),
@@ -321,6 +326,13 @@ namespace InventoryPlus.Pages
             if (string.IsNullOrWhiteSpace(currentProduct.Category))
                 validationErrors.Add("Category");
 
+            currentProduct.Barcode = currentProduct.Barcode.Trim();
+            if (currentProduct.Barcode.Length > 0 && Inventory.ActiveProducts.FirstOrDefault(p => p.Guid != currentProduct.Guid && p.Barcode == currentProduct.Barcode) is Product clash)
+            {
+                Toast.Show($"Barcode already used by \"{clash.Name}\".", "error");
+                return;
+            }
+
             if (validationErrors.Any())
             {
                 Toast.Show("Please fill in all required fields.", "error");
@@ -346,6 +358,8 @@ namespace InventoryPlus.Pages
                         existing.HasIngredients = currentProduct.HasIngredients;
                         existing.StockCount = currentProduct.StockCount;
                         existing.ShowOnMenu = currentProduct.ShowOnMenu;
+                        existing.Barcode = currentProduct.Barcode.Trim();
+                        existing.CostPrice = currentProduct.CostPrice;
                         existing.RequiredIngredients = currentProduct.HasIngredients ? currentProduct.RequiredIngredients : new();
                         await Inventory.UpdateProductAsync(existing, JS);
                         Toast.Show($"\"{existing.Name}\" updated successfully!");

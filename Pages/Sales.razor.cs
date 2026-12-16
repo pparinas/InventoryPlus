@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Authorization;
+using System.Globalization;
 using InventoryPlus.Services;
 using InventoryPlus.Models;
 using InventoryPlus.Components;
@@ -11,6 +13,7 @@ namespace InventoryPlus.Pages
     {
         [Inject] public InventoryService Inventory { get; set; } = default!;
         [Inject] public OrderService Orders { get; set; } = default!;
+        [Inject] public ShopService Shop { get; set; } = default!;
         [Inject] public SettingsService AppSettings { get; set; } = default!;
         [Inject] public ToastService Toast { get; set; } = default!;
         [Inject] public NavigationManager Nav { get; set; } = default!;
@@ -29,36 +32,24 @@ namespace InventoryPlus.Pages
         protected bool isProcessing = false;
 
         // Sales history
-        protected bool showSalesHistory = false;
         protected string historyFilter = "Daily";
         protected int historyPage = 1;
         protected const int HistoryPageSize = 10;
+        protected TransactionActions actions = default!;
 
         // POS mode PIN prompts
         protected bool showEnterPinPrompt = false;
         protected bool showExitPinPrompt = false;
 
-        // POS mode edit/void
-        protected bool showActionPinPrompt = false;
-        protected bool showEditSaleModal = false;
-        protected bool showVoidConfirm = false;
-        protected bool showHistoryReceipt = false;
-        protected Sale? editingSale;
-        protected Sale? voidingSale;
-        protected Sale? historyReceiptSale;
-        protected int editQty;
-        protected string editPaymentMethod = "Cash";
-        protected string editDiscountType = "None";
-        protected double editDiscountAmount;
-        private Action? _pendingPinAction;
+        // Receipt for the sale just completed
+        protected List<Sale>? lastSaleLines;
+        protected double? lastCashReceived;
 
-        // Receipt data
-        protected List<Receipt.ReceiptItem>? lastSaleItems;
-        protected DateTime lastSaleDate;
-        protected string lastCustomerName = "";
-        protected double lastSubtotal, lastTaxTotal, lastTotal, lastDiscountAmount;
-        protected string lastPaymentMethod = "Cash";
-        protected string lastDiscountType = "None";
+        // Cashier + register
+        protected bool showCashierModal, showOpenRegister;
+        protected string cashierPickId = "", cashierPin = "", cashierError = "";
+        protected string openingCashInput = "", countedCashInput = "", closingNote = "";
+        protected ShopService.ShiftSummary? closingSummary;
 
         protected class CartItem
         {
@@ -73,6 +64,7 @@ namespace InventoryPlus.Pages
             Inventory.OnStateChanged += HandleStateChanged;
             AppSettings.OnStateChanged += HandleStateChanged;
             Orders.OnStateChanged += HandleStateChanged;
+            Shop.OnStateChanged += HandleStateChanged;
             Orders.SubscribeRealtime(() => InvokeAsync(StateHasChanged));
         }
 
@@ -83,6 +75,7 @@ namespace InventoryPlus.Pages
             Inventory.OnStateChanged -= HandleStateChanged;
             AppSettings.OnStateChanged -= HandleStateChanged;
             Orders.OnStateChanged -= HandleStateChanged;
+            Shop.OnStateChanged -= HandleStateChanged;
         }
 
         protected IEnumerable<string> Categories => Inventory.ActiveProducts
@@ -97,25 +90,42 @@ namespace InventoryPlus.Pages
                 if (selectedCategory != "All")
                     products = products.Where(p => (string.IsNullOrEmpty(p.Category) ? "Other" : p.Category) == selectedCategory);
                 if (!string.IsNullOrWhiteSpace(searchQuery))
-                    products = products.Where(p => p.Name.Contains(searchQuery, StringComparison.OrdinalIgnoreCase));
+                    products = products.Where(p => p.Name.Contains(searchQuery, StringComparison.OrdinalIgnoreCase)
+                                                   || (p.Barcode.Length > 0 && p.Barcode == searchQuery.Trim()));
                 return products;
             }
         }
 
-        protected double Subtotal => Cart.Sum(c => c.Product.SellingPrice * c.Quantity);
-        protected double TaxTotal => Cart.Sum(c => c.Product.SellingPrice * Math.Min(c.Product.TaxRate, 1.0) * c.Quantity);
-        protected double DiscountDisplay
+        /// <summary>Barcode scanners type the code and press Enter.</summary>
+        protected void OnSearchKeyDown(KeyboardEventArgs e)
         {
-            get
-            {
-                if (discountType == "Percentage" && discountAmount > 0)
-                    return (Subtotal + TaxTotal) * (discountAmount / 100.0);
-                if (discountType == "Fixed" && discountAmount > 0)
-                    return discountAmount;
-                return 0;
-            }
+            if (e.Key != "Enter" || string.IsNullOrWhiteSpace(searchQuery)) return;
+            var q = searchQuery.Trim();
+            var match = Inventory.ActiveProducts.FirstOrDefault(p => p.Barcode.Length > 0 && p.Barcode == q)
+                        ?? (FilteredProducts.Take(2).ToList() is { Count: 1 } one ? one[0] : null);
+            if (match == null) { Toast.Show($"No product with barcode {q}", "info"); return; }
+            if (match.AvailableCount <= 0) { Toast.Show($"{match.Name} is out of stock", "info"); return; }
+            AddToCart(match);
+            searchQuery = "";
         }
-        protected double Total => Math.Max(0, Subtotal + TaxTotal - DiscountDisplay);
+
+        private List<SaleMath.Line> CartLines => Cart
+            .Select(c => new SaleMath.Line(c.Product.SellingPrice, c.Product.TaxRate, c.Product.TotalCost, c.Quantity)).ToList();
+
+        protected double Subtotal => Cart.Sum(c => c.Product.SellingPrice * c.Quantity);
+        protected double TaxTotal => Cart.Sum(c => c.Product.SellingPrice * Math.Clamp(c.Product.TaxRate, 0, 1) * c.Quantity);
+        protected double DiscountDisplay => SaleMath.CartDiscount(CartLines.Sum(SaleMath.Gross), discountType, discountAmount);
+        // Same math that gets saved, so the screen and the records always agree.
+        protected double Total => SaleMath.Price(CartLines, discountType, discountAmount).Sum(p => p.Total);
+
+        // Cash tendered / change
+        protected string cashInput = "";
+        protected double? cashPaid => ParseMoney(cashInput);
+        protected double Change => Math.Round((cashPaid ?? 0) - Total, 2);
+        protected static readonly double[] CashSuggestions = { 100, 200, 500, 1000 };
+
+        protected static double? ParseMoney(string s) =>
+            double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && v >= 0 ? v : null;
 
         protected void AddToCart(Product p)
         {
@@ -167,42 +177,53 @@ namespace InventoryPlus.Pages
             showClearConfirm = false;
         }
 
+
         protected async Task CompleteSale()
         {
             if (!Cart.Any() || isProcessing) return;
+            if (Shop.NeedsCashier)
+            {
+                showCashierModal = true;
+                Toast.Show("Choose who's at the register first.", "info");
+                return;
+            }
+            if (paymentMethod == "Utang" && string.IsNullOrWhiteSpace(customerName))
+            {
+                Toast.Show("Utang needs the customer's name.", "error");
+                return;
+            }
+            if (paymentMethod == "Cash" && cashPaid.HasValue && Change < 0)
+            {
+                Toast.Show($"Cash received is short by ₱{AppSettings.FormatPrice(-Change)}", "error");
+                return;
+            }
             isProcessing = true;
 
             try
             {
-                // Build receipt items before sale modifies stock
-                lastSaleItems = Cart.Select(c => new Receipt.ReceiptItem
+                var lines = await Inventory.RecordCartAsync(
+                    Cart.Select(c => (c.Product, c.Quantity)).ToList(),
+                    new InventoryService.CartInfo(paymentMethod, customerName, saleNote, discountType, discountAmount, Shop.CurrentCashierName),
+                    JS);
+                if (lines == null)
                 {
-                    Name = c.Product.Name,
-                    Quantity = c.Quantity,
-                    UnitPrice = c.Product.SellingPrice
-                }).ToList();
-                lastSubtotal = Subtotal;
-                lastTaxTotal = TaxTotal;
-                lastTotal = Total;
-                lastSaleDate = DateTime.Now;
-                lastCustomerName = customerName;
-                lastPaymentMethod = paymentMethod;
-                lastDiscountAmount = discountAmount;
-                lastDiscountType = discountType;
-
-                var itemCount = Cart.Sum(c => c.Quantity);
-                foreach (var item in Cart)
-                {
-                    await Inventory.RecordSaleAsync(item.Product, item.Quantity, saleNote, paymentMethod, customerName, discountAmount, discountType, JS);
+                    Toast.Show("Stock changed — check the quantities in the cart.", "error");
+                    return;
                 }
 
-                Toast.Show($"Sale completed — {itemCount} item(s) sold!", "success");
+                Toast.Show(Inventory.PendingSyncCount > 0
+                    ? $"Sale saved — {lines.Sum(l => l.QuantitySold)} item(s). It will sync when you're back online."
+                    : $"Sale completed — {lines.Sum(l => l.QuantitySold)} item(s) sold!", "success");
 
+                lastSaleLines = lines;
+                lastCashReceived = paymentMethod == "Cash" ? cashPaid : null;
                 Cart.Clear();
                 saleNote = "";
                 customerName = "";
                 discountType = "None";
                 discountAmount = 0;
+                cashInput = "";
+                paymentMethod = "Cash";
                 showMobileCart = false;
                 showReceipt = true;
             }
@@ -216,16 +237,7 @@ namespace InventoryPlus.Pages
             }
         }
 
-        // ── POS Mode: Today's stats ──
-        protected IEnumerable<Sale> TodaySales => Inventory.Sales
-            .Where(s => !s.IsVoided && s.Date.ToLocalTime().Date == DateTime.Today);
-
-        protected double TodayRevenue => TodaySales.Sum(s => s.TotalAmount);
-        protected double TodayProfit => TodaySales.Sum(s => s.ProfitAmount);
-        protected int TodayTransactions => TodaySales.Count();
-        protected int TodayItemsSold => TodaySales.Sum(s => s.QuantitySold);
-
-        // ── POS Mode: Sales history ──
+        // ── POS Mode: Sales history (one row per receipt) ──
         protected IEnumerable<Sale> HistorySales
         {
             get
@@ -233,13 +245,18 @@ namespace InventoryPlus.Pages
                 var now = DateTime.Now;
                 return historyFilter switch
                 {
-                    "Daily" => Inventory.Sales.Where(s => s.Date.ToLocalTime().Date == now.Date),
-                    "Weekly" => Inventory.Sales.Where(s => s.Date >= now.AddDays(-7)),
-                    "Monthly" => Inventory.Sales.Where(s => s.Date >= now.AddDays(-30)),
+                    "Weekly" => Inventory.Sales.Where(s => s.Date.ToLocalTime() >= now.AddDays(-7)),
+                    "Monthly" => Inventory.Sales.Where(s => s.Date.ToLocalTime() >= now.AddDays(-30)),
                     _ => Inventory.Sales.Where(s => s.Date.ToLocalTime().Date == now.Date)
                 };
             }
         }
+
+        protected List<List<Sale>> HistoryReceipts => HistorySales
+            .GroupBy(s => s.TxKey)
+            .Select(g => g.ToList())
+            .OrderByDescending(g => g[0].Date)
+            .ToList();
 
         protected void SetHistoryPage(int p) { historyPage = p; }
 
@@ -247,13 +264,9 @@ namespace InventoryPlus.Pages
         protected void EnterPosMode()
         {
             if (AppSettings.IsPinRequired(PinScope.PosMode))
-            {
                 showEnterPinPrompt = true;
-            }
             else
-            {
                 AppSettings.IsPosMode = true;
-            }
         }
 
         protected void OnEnterPinVerified()
@@ -282,104 +295,54 @@ namespace InventoryPlus.Pages
             Nav.NavigateTo("dashboard");
         }
 
-        // ── POS Mode: Edit / Void / Receipt ──
-        protected void PrintHistoryReceipt(Sale sale)
+        // ── Cashier ──
+        protected async Task SignInCashier()
         {
-            historyReceiptSale = sale;
-            showHistoryReceipt = true;
+            var c = Shop.Cashiers.FirstOrDefault(x => x.Guid.ToString() == cashierPickId);
+            if (c == null) { cashierError = "Choose a cashier."; return; }
+            if (!await Shop.SignInCashierAsync(c, cashierPin, JS)) { cashierError = "Wrong PIN."; cashierPin = ""; return; }
+            cashierError = cashierPin = "";
+            showCashierModal = false;
+            Toast.Show($"Hi {c.Name}!", "success");
         }
 
-        protected void StartEditSale(Sale sale)
+        protected async Task SignOutCashier()
         {
-            if (AppSettings.IsPinRequired(PinScope.Sales))
-            {
-                _pendingPinAction = () =>
-                {
-                    DoOpenEditSale(sale);
-                    InvokeAsync(StateHasChanged);
-                };
-                showActionPinPrompt = true;
-            }
-            else
-            {
-                DoOpenEditSale(sale);
-            }
+            await Shop.SignOutCashierAsync(JS);
+            cashierPickId = cashierPin = cashierError = "";
         }
 
-        private void DoOpenEditSale(Sale sale)
+        // ── Register ──
+        protected async Task OpenRegister()
         {
-            editingSale = sale;
-            editQty = sale.QuantitySold;
-            editPaymentMethod = sale.PaymentMethod;
-            editDiscountType = sale.DiscountType;
-            editDiscountAmount = sale.DiscountAmount;
-            showEditSaleModal = true;
-        }
-
-        protected async Task SaveEditSale()
-        {
-            if (editingSale == null) return;
-
-            editingSale.QuantitySold = editQty;
-            editingSale.PaymentMethod = editPaymentMethod;
-            editingSale.DiscountType = editDiscountType;
-            editingSale.DiscountAmount = editDiscountAmount;
-
             try
             {
-                await Inventory.UpdateSaleAsync(editingSale, JS);
-                Toast.Show("Sale updated successfully!");
+                await Shop.OpenRegisterAsync(ParseMoney(openingCashInput) ?? 0);
+                showOpenRegister = false;
+                Toast.Show("Register opened.", "success");
             }
-            catch (Exception ex)
-            {
-                Toast.Show($"Failed to update sale: {ex.Message}", "error");
-            }
-
-            showEditSaleModal = false;
-            editingSale = null;
+            catch (Exception ex) { Toast.Show($"Couldn't open the register: {ex.Message}", "error"); }
         }
 
-        protected void StartVoidSale(Sale sale)
+        protected void OpenCloseRegister()
         {
-            if (AppSettings.IsPinRequired(PinScope.Sales))
-            {
-                _pendingPinAction = () =>
-                {
-                    voidingSale = sale;
-                    showVoidConfirm = true;
-                    InvokeAsync(StateHasChanged);
-                };
-                showActionPinPrompt = true;
-            }
-            else
-            {
-                voidingSale = sale;
-                showVoidConfirm = true;
-            }
+            if (Shop.OpenShift is not RegisterShift s) return;
+            closingSummary = Shop.Summarize(s);
+            countedCashInput = closingNote = "";
         }
 
-        protected async Task ConfirmVoidSale()
+        protected async Task CloseRegister()
         {
-            if (voidingSale == null) return;
-
+            if (ParseMoney(countedCashInput) is not double counted || closingSummary == null) return;
             try
             {
-                await Inventory.VoidSaleAsync(voidingSale, JS);
-                Toast.Show("Sale voided. Stock restored.", "info");
+                var diff = Math.Round(counted - closingSummary.Expected, 2);
+                await Shop.CloseRegisterAsync(counted, closingNote);
+                closingSummary = null;
+                Toast.Show(diff == 0 ? "Register closed — balanced." : $"Register closed — {(diff > 0 ? "over" : "short")} ₱{AppSettings.FormatPrice(Math.Abs(diff))}.",
+                    diff == 0 ? "success" : "info");
             }
-            catch (Exception ex)
-            {
-                Toast.Show($"Failed to void sale: {ex.Message}", "error");
-            }
-
-            showVoidConfirm = false;
-            voidingSale = null;
-        }
-
-        protected void OnActionPinVerified()
-        {
-            _pendingPinAction?.Invoke();
-            _pendingPinAction = null;
+            catch (Exception ex) { Toast.Show($"Couldn't close the register: {ex.Message}", "error"); }
         }
     }
 }

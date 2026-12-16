@@ -47,6 +47,13 @@ namespace InventoryPlus.Models
         [Column("show_on_menu")]
         public bool ShowOnMenu { get; set; } = true;
 
+        [Column("barcode")]
+        public string Barcode { get; set; } = string.Empty;
+
+        /// <summary>Cost per unit for products sold without ingredients (e.g. resold goods).</summary>
+        [Column("cost_price")]
+        public double CostPrice { get; set; }
+
         [Reference(typeof(ProductIngredient), includeInQuery: false)]
         public List<ProductIngredient> RequiredIngredients { get; set; } = new();
 
@@ -59,7 +66,7 @@ namespace InventoryPlus.Models
         /// the cost contribution is ConvertSafe(20, "g", "kg") * 50 = 0.02 * 50 = ₱1.
         /// </summary>
         [JsonIgnore]
-        public double TotalCost => RequiredIngredients.Sum(i =>
+        public double TotalCost => !HasIngredients ? CostPrice : RequiredIngredients.Sum(i =>
         {
             if (i.Ingredient == null) return 0;
             var convertedQty = UnitConverter.ConvertSafe(

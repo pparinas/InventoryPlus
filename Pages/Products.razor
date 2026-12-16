@@ -76,6 +76,10 @@ else
                 <div class="stock-card-actions">
                     <button class="btn btn-ghost btn-sm" style="flex:1;justify-content:center" @onclick="() => viewingRecipeProduct = item" title="View recipe"><i class="fa-solid fa-book-open"></i></button>
                     <button class="btn btn-ghost btn-sm" style="flex:1;justify-content:center" @onclick="() => Duplicate(item)" title="Duplicate"><i class="fa-solid fa-clone"></i></button>
+                    @if (!item.HasIngredients)
+                    {
+                        <button class="btn btn-ghost btn-sm" style="flex:1;justify-content:center" @onclick="() => restockItem = item" title="Restock"><i class="fa-solid fa-truck-ramp-box"></i></button>
+                    }
                     <button class="btn btn-ghost btn-sm" style="flex:1;justify-content:center" @onclick="() => Edit(item)"><i class="fa-solid fa-pen"></i> Edit</button>
                     <button class="btn btn-danger btn-sm" style="flex:1;justify-content:center" @onclick="() => ConfirmDelete(item)"><i class="fa-solid fa-trash"></i> Delete</button>
                 </div>
@@ -156,6 +160,10 @@ else
                                 <div style="display:flex;gap:4px;justify-content:flex-end">
                                     <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => viewingRecipeProduct = item" title="View recipe"><i class="fa-solid fa-book-open"></i></button>
                                     <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => Duplicate(item)" title="Duplicate"><i class="fa-solid fa-clone"></i></button>
+                                    @if (!item.HasIngredients)
+                                    {
+                                        <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => restockItem = item" title="Restock"><i class="fa-solid fa-truck-ramp-box"></i></button>
+                                    }
                                     <button class="btn btn-ghost btn-sm btn-icon" @onclick="() => Edit(item)"><i class="fa-solid fa-pen"></i></button>
                                     <button class="btn btn-danger btn-sm btn-icon" @onclick="() => ConfirmDelete(item)"><i class="fa-solid fa-trash"></i></button>
                                 </div>
@@ -177,6 +185,8 @@ else
 </div>
 
 }
+
+<RestockModal Item="restockItem" OnClose="() => restockItem = null" />
 
 <AppModal IsOpen="showModal" IsOpenChanged="@((v) => { showModal = v; })" Size="ExtraLarge">
     <Header>
@@ -223,11 +233,22 @@ else
 
                 @if (!currentProduct.HasIngredients)
                 {
-                <div class="form-group">
-                    <label class="form-label">Stock Count</label>
-                    <input class="form-control" type="number" step="1" @bind="currentProduct.StockCount" placeholder="0" />
+                <div class="form-row">
+                    <div class="form-group">
+                        <label class="form-label">Stock Count</label>
+                        <input class="form-control" type="number" step="1" @bind="currentProduct.StockCount" placeholder="0" />
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Cost per Item (₱)</label>
+                        <input class="form-control" type="number" step="0.01" min="0" @bind="currentProduct.CostPrice" placeholder="What you paid" />
+                    </div>
                 </div>
                 }
+
+                <div class="form-group">
+                    <label class="form-label">Barcode</label>
+                    <input class="form-control" @bind="currentProduct.Barcode" placeholder="Scan or type (optional)" />
+                </div>
             </div>
             <div>
                 <div class="form-group">

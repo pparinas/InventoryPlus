@@ -1,0 +1,116 @@
+@page "/credits"
+<PageTitle>Utang | @AppSettings.CompanyName</PageTitle>
+
+<div class="section-gap fade-in">
+    <div class="page-header">
+        <div>
+            <h1>Utang</h1>
+            <p>Customers who bought on credit, and what they've paid back.</p>
+        </div>
+    </div>
+
+    @if (Shop.LoadError != null)
+    {
+        <div class="card card-p" style="font-size:12px">
+            <i class="fa-solid fa-triangle-exclamation" style="color:var(--amber)"></i>
+            Needs the database update in <code>.specs/2026-12-17-pos-transactions-migration.sql</code>.
+        </div>
+    }
+
+    <div class="stat-grid-3">
+        <div class="stat-card" style="display:flex;flex-direction:row;align-items:center;gap:10px">
+            <div class="stat-card-icon si-amber"><i class="fa-solid fa-book"></i></div>
+            <div>
+                <div class="stat-card-value" style="font-size:16px">₱@AppSettings.FormatCurrency(Balances.Where(b => b.Balance > 0).Sum(b => b.Balance))</div>
+                <div class="stat-card-label">Total owed</div>
+            </div>
+        </div>
+        <div class="stat-card" style="display:flex;flex-direction:row;align-items:center;gap:10px">
+            <div class="stat-card-icon si-lime"><i class="fa-solid fa-users"></i></div>
+            <div>
+                <div class="stat-card-value" style="font-size:16px">@Balances.Count(b => b.Balance > 0)</div>
+                <div class="stat-card-label">Customers owing</div>
+            </div>
+        </div>
+        <div class="stat-card" style="display:flex;flex-direction:row;align-items:center;gap:10px">
+            <div class="stat-card-icon si-green"><i class="fa-solid fa-hand-holding-dollar"></i></div>
+            <div>
+                <div class="stat-card-value" style="font-size:16px">₱@AppSettings.FormatCurrency(Shop.CreditPayments.Where(p => p.Date.ToLocalTime() >= DateTime.Today.AddDays(-30)).Sum(p => p.Amount))</div>
+                <div class="stat-card-label">Paid back (30 days)</div>
+            </div>
+        </div>
+    </div>
+
+    <div class="filter-bar">
+        <input class="form-control search-input" placeholder="Search customer…" @bind="search" @bind:event="oninput" />
+        <div class="pill-group">
+            <button class="pill @(showAll ? "" : "active")" @onclick="() => showAll = false">Owing</button>
+            <button class="pill @(showAll ? "active" : "")" @onclick="() => showAll = true">All</button>
+        </div>
+    </div>
+
+    @if (!Visible.Any())
+    {
+        <EmptyState Icon="fa-solid fa-book" Title="No utang" Message="Choose Utang as the payment method at the POS to sell on credit." />
+    }
+    else
+    {
+        <div class="card" style="overflow:hidden">
+            @foreach (var b in Visible)
+            {
+                <ListRow Flat="true" Icon="fa-solid fa-user" IconClass="@(b.Balance > 0 ? "si-amber" : "si-green")"
+                         Title="@b.Name" Sub="@($"Last activity {b.LastActivity.ToLocalTime():MMM dd} · charged ₱{AppSettings.FormatCurrency(b.Charged)} · paid ₱{AppSettings.FormatCurrency(b.Paid)}")">
+                    <Trailing>
+                        <div style="display:flex;align-items:center;gap:6px">
+                            <span class="mono fw-700 @(b.Balance > 0 ? "text-red" : "text-lime")">₱@AppSettings.FormatCurrency(b.Balance)</span>
+                            <button class="btn btn-ghost btn-sm" @onclick="() => Open(b.Name)"><i class="fa-solid fa-book-open"></i> Open</button>
+                        </div>
+                    </Trailing>
+                </ListRow>
+            }
+        </div>
+    }
+</div>
+
+<AppModal IsOpen="selected != null" IsOpenChanged="@(v => { if (!v) selected = null; })" Size="Large">
+    <Header><h5>@selected</h5></Header>
+    <Content>
+        @if (selected != null)
+        {
+            var balance = Shop.BalanceOf(selected);
+            <div class="cart-total-row grand"><span>Balance</span><span class="mono">₱@AppSettings.FormatPrice(balance)</span></div>
+
+            <div style="display:flex;gap:6px;margin:10px 0;flex-wrap:wrap;align-items:center">
+                <input class="form-control" style="width:130px" type="number" step="0.01" min="0" inputmode="decimal" placeholder="Amount" @bind="amountInput" @bind:event="oninput" />
+                @if (balance > 0)
+                {
+                    <button class="btn btn-ghost btn-sm" @onclick="() => amountInput = balance.ToString(System.Globalization.CultureInfo.InvariantCulture)">Full ₱@AppSettings.FormatPrice(balance)</button>
+                }
+                <select class="form-control" style="width:100px" @bind="method">
+                    <option>Cash</option>
+                    <option>GCash</option>
+                </select>
+                <input class="form-control" style="flex:1;min-width:100px" placeholder="Note (optional)" @bind="note" />
+                <button class="btn btn-primary btn-sm" disabled="@busy" @onclick="RecordPayment"><i class="fa-solid fa-check"></i> Record payment</button>
+            </div>
+
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>Date</th><th>What</th><th style="text-align:right">Amount</th></tr></thead>
+                    <tbody>
+                        @foreach (var e in History(selected))
+                        {
+                            <tr>
+                                <td style="font-size:11px">@e.Date.ToLocalTime().ToString("MMM dd, h:mm tt")</td>
+                                <td>@e.What</td>
+                                <td class="mono" style="text-align:right;font-weight:700;color:@(e.Amount > 0 ? "var(--red)" : "var(--lime)")">
+                                    @(e.Amount > 0 ? "+" : "−")₱@AppSettings.FormatPrice(Math.Abs(e.Amount))
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </Content>
+</AppModal>

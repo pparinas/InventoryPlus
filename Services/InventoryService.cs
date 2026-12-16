@@ -49,13 +49,18 @@ namespace InventoryPlus.Services
                 // 1. Load from cache immediately so the UI can render with last-known data
                 if (js != null)
                 {
+                    _js = js;
                     hasCache = await LoadFromCacheAsync(js, userId);
+                    await LoadPendingAsync();
                     if (hasCache)
                     {
                         IsLoaded = true;
                         NotifyStateChanged();
                     }
                 }
+
+                // 2. Send sales made offline before fetching, so the fetch already includes them
+                await FlushPendingAsync();
 
                 // Load all tables in parallel (5 queries → 1 round-trip window)
                 var ingredientsTask = _supabase.From<Ingredient>()
@@ -90,8 +95,9 @@ namespace InventoryPlus.Services
 
                 Sales = salesTask.Result.Models.OrderByDescending(s => s.Date).ToList();
                 OpexItems = opexTask.Result.Models.OrderByDescending(o => o.Date).ToList();
+                ReapplyPending();
 
-                IsOffline = false;
+                IsOffline = _pending.Count > 0;
                 IsLoaded = true;
 
                 // 3. Persist fresh data for next offline/fast load
@@ -243,126 +249,250 @@ namespace InventoryPlus.Services
 
         // ── Sales ──────────────────────────────────────────────────────────────
 
-        public async Task<Sale?> RecordSaleAsync(Product product, int quantity, string note = "", string paymentMethod = "Cash", string customerName = "", double discountAmount = 0, string discountType = "None", IJSRuntime? js = null)
+        public record CartInfo(string PaymentMethod, string CustomerName, string Note,
+                               string DiscountType, double DiscountAmount, string CashierName);
+
+        /// <summary>A stock change sent with a cart. Qty &gt; 0 takes stock, &lt; 0 puts it back.</summary>
+        public record StockDelta(string Kind, Guid Id, double Qty);
+
+        /// <summary>A cart saved locally and not yet confirmed by the server.</summary>
+        public class PendingCart
         {
-            if (product.AvailableCount < quantity) return null;
+            public Guid TransactionId { get; set; }
+            public string Lines { get; set; } = "[]";
+            public string Stock { get; set; } = "[]";
+        }
 
-            var subtotal = product.SellingPrice * quantity;
-            var tax = product.SellingPrice * product.TaxRate * quantity;
-            var total = subtotal + tax;
+        private record LineDto(Guid Guid, Guid ProductId, string ProductName, int QuantitySold, double? UnitPrice,
+            double TotalAmount, double TaxAmount, double ProfitAmount, DateTime Date, string Note,
+            string PaymentMethod, string CustomerName, double DiscountAmount, string DiscountType,
+            string CashierName, Guid? RefundOf);
 
-            // Apply discount
-            if (discountType == "Percentage" && discountAmount > 0)
-                total -= total * (discountAmount / 100.0);
-            else if (discountType == "Fixed" && discountAmount > 0)
-                total -= discountAmount;
-            if (total < 0) total = 0;
+        private static readonly JsonSerializerOptions Snake = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
-            var profit = subtotal - (product.TotalCost * quantity);
+        private List<PendingCart> _pending = new();
+        private IJSRuntime? _js;
+        private System.Threading.Timer? _retryTimer;
+        private readonly System.Threading.SemaphoreSlim _flushLock = new(1, 1);
 
-            // Update local state immediately
-            if (product.HasIngredients)
-            {
-                foreach (var req in product.RequiredIngredients)
-                {
-                    if (req.Ingredient != null)
-                    {
-                        var deduct = UnitConverter.ConvertSafe(req.QuantityRequired, req.EffectiveUsageUnit, req.Ingredient.Unit) * quantity;
-                        req.Ingredient.Stock -= deduct;
-                    }
-                }
-            }
-            else
-            {
-                product.StockCount -= quantity;
-                if (product.StockCount < 0) product.StockCount = 0;
-            }
+        public int PendingSyncCount => _pending.Count;
+        public string? LastSyncError { get; private set; }
+        public bool IsPendingSync(Sale s) => s.TransactionId is Guid t && _pending.Any(p => p.TransactionId == t);
 
-            var sale = new Sale
+        /// <summary>Whether return / change payment / void make sense for this sale's receipt.</summary>
+        public bool CanChange(Sale s) => !s.IsVoided && !s.IsRefund && !IsPendingSync(s);
+
+        /// <summary>Voiding puts stock back, so a receipt that already has returns can't be voided.</summary>
+        public bool CanVoid(Sale s) => CanChange(s) && !TransactionLines(s).Any(l => ReturnedQty(l) > 0);
+
+        /// <summary>All lines of the receipt this sale belongs to.</summary>
+        public List<Sale> TransactionLines(Sale s) => Sales.Where(x => x.TxKey == s.TxKey).ToList();
+
+        /// <summary>How many of this line have already been returned.</summary>
+        public int ReturnedQty(Sale line) => -Sales.Where(s => s.RefundOf == line.Guid && !s.IsVoided).Sum(s => s.QuantitySold);
+
+        /// <summary>
+        /// Saves a whole cart as one transaction. Stock and the sales list update right away;
+        /// the server write is queued and retried until it goes through, so going offline
+        /// never loses a sale. Returns null if any line no longer has enough stock.
+        /// </summary>
+        public async Task<List<Sale>?> RecordCartAsync(IReadOnlyList<(Product Product, int Quantity)> cart, CartInfo info, IJSRuntime? js = null)
+        {
+            if (cart.Count == 0) return null;
+            foreach (var g in cart.GroupBy(c => c.Product.Guid))
+                if (g.Sum(c => c.Quantity) is var q && (q <= 0 || g.First().Product.AvailableCount < q)) return null;
+
+            var priced = SaleMath.Price(
+                cart.Select(c => new SaleMath.Line(c.Product.SellingPrice, c.Product.TaxRate, c.Product.TotalCost, c.Quantity)).ToList(),
+                info.DiscountType, info.DiscountAmount);
+
+            var txId = Guid.NewGuid();
+            var now = DateTime.Now; // local, like rows loaded from the database, so date filters and shift math agree
+            var lines = cart.Select((c, i) => new Sale
             {
                 OwnerId = _ownerGuid,
-                ProductId = product.Guid,
-                ProductName = product.Name,
-                QuantitySold = quantity,
-                TotalAmount = total,
-                TaxAmount = tax,
-                ProfitAmount = profit,
-                Date = DateTime.UtcNow,
-                Note = note,
-                PaymentMethod = paymentMethod,
-                CustomerName = customerName,
-                DiscountAmount = discountAmount,
-                DiscountType = discountType
-            };
+                TransactionId = txId,
+                ProductId = c.Product.Guid,
+                ProductName = c.Product.Name,
+                QuantitySold = c.Quantity,
+                UnitPrice = c.Product.SellingPrice,
+                TotalAmount = priced[i].Total,
+                TaxAmount = priced[i].Tax,
+                ProfitAmount = priced[i].Profit,
+                Date = now,
+                Note = info.Note,
+                PaymentMethod = info.PaymentMethod,
+                CustomerName = info.CustomerName.Trim(),
+                DiscountAmount = info.DiscountType == "None" ? 0 : info.DiscountAmount,
+                DiscountType = info.DiscountType,
+                CashierName = info.CashierName
+            }).ToList();
 
-            Sales.Insert(0, sale);
-            if (js != null) await SaveCacheAsync(js);
+            var stock = cart.SelectMany(c => StockDeltas(c.Product, c.Quantity)).ToList();
+            await CommitAsync(txId, lines, stock, js);
+            return lines;
+        }
+
+        /// <summary>Returns items from earlier sales as one new (negative) transaction.</summary>
+        public async Task<List<Sale>?> RecordReturnAsync(IReadOnlyList<(Sale Line, int Quantity)> returns, bool restock, string cashierName, IJSRuntime? js = null)
+        {
+            var valid = returns.Where(r => r.Quantity > 0 && r.Quantity <= r.Line.QuantitySold - ReturnedQty(r.Line)).ToList();
+            if (valid.Count == 0) return null;
+
+            var txId = Guid.NewGuid();
+            var now = DateTime.Now; // local, like rows loaded from the database, so date filters and shift math agree
+            var lines = valid.Select(r =>
+            {
+                var refund = SaleMath.Refund(new SaleMath.Priced(r.Line.TotalAmount, r.Line.TaxAmount, r.Line.ProfitAmount), r.Line.QuantitySold, r.Quantity);
+                return new Sale
+                {
+                    OwnerId = _ownerGuid,
+                    TransactionId = txId,
+                    RefundOf = r.Line.Guid,
+                    ProductId = r.Line.ProductId,
+                    ProductName = r.Line.ProductName,
+                    QuantitySold = -r.Quantity,
+                    UnitPrice = r.Line.UnitPrice,
+                    TotalAmount = refund.Total,
+                    TaxAmount = refund.Tax,
+                    ProfitAmount = refund.Profit,
+                    Date = now,
+                    Note = r.Line.ReceiptNo is int n ? $"Return from receipt #{n}" : "Return",
+                    PaymentMethod = r.Line.PaymentMethod,
+                    CustomerName = r.Line.CustomerName,
+                    CashierName = cashierName
+                };
+            }).ToList();
+
+            var stock = restock
+                ? valid.SelectMany(r => Products.FirstOrDefault(p => p.Guid == r.Line.ProductId) is Product p
+                    ? StockDeltas(p, -r.Quantity) : Enumerable.Empty<StockDelta>()).ToList()
+                : new List<StockDelta>();
+
+            await CommitAsync(txId, lines, stock, js);
+            return lines;
+        }
+
+        private static IEnumerable<StockDelta> StockDeltas(Product p, double qty) => p.HasIngredients
+            ? p.RequiredIngredients.Where(r => r.Ingredient != null).Select(r => new StockDelta("ingredient", r.IngredientId,
+                UnitConverter.ConvertSafe(r.QuantityRequired, r.EffectiveUsageUnit, r.Ingredient!.Unit) * qty))
+            : new[] { new StockDelta("product", p.Guid, qty) };
+
+        private void ApplyStockLocally(IEnumerable<StockDelta> stock)
+        {
+            foreach (var d in stock)
+            {
+                if (d.Kind == "ingredient" && Ingredients.FirstOrDefault(i => i.Guid == d.Id) is Ingredient ing)
+                    ing.Stock -= d.Qty;
+                else if (d.Kind == "product" && Products.FirstOrDefault(p => p.Guid == d.Id) is Product prod)
+                    prod.StockCount = Math.Max(0, prod.StockCount - d.Qty);
+            }
+        }
+
+        private async Task CommitAsync(Guid txId, List<Sale> lines, List<StockDelta> stock, IJSRuntime? js)
+        {
+            if (js != null) _js = js;
+            ApplyStockLocally(stock);
+            Sales.InsertRange(0, lines);
+
+            _pending.Add(new PendingCart
+            {
+                TransactionId = txId,
+                Lines = JsonSerializer.Serialize(lines.Select(ToDto), Snake),
+                Stock = JsonSerializer.Serialize(stock, Snake)
+            });
+            await SavePendingAsync();
+            if (_js != null) await SaveCacheAsync(_js);
             NotifyStateChanged();
 
-            // Sync to DB
-            await SyncSafeAsync(js, async () =>
-            {
-                try
-                {
-                    var ingredientUpdates = product.HasIngredients
-                        ? product.RequiredIngredients
-                            .Where(r => r.Ingredient != null)
-                            .Select(r => new { id = r.IngredientId, deduct = UnitConverter.ConvertSafe(r.QuantityRequired, r.EffectiveUsageUnit, r.Ingredient!.Unit) * quantity })
-                            .ToArray()
-                        : Array.Empty<object>();
-
-                    var rpcParams = new Dictionary<string, object>
-                    {
-                        ["p_owner_id"] = _ownerGuid.ToString(),
-                        ["p_product_id"] = product.Guid.ToString(),
-                        ["p_product_name"] = product.Name,
-                        ["p_quantity_sold"] = quantity,
-                        ["p_total_amount"] = total,
-                        ["p_tax_amount"] = tax,
-                        ["p_profit_amount"] = profit,
-                        ["p_note"] = note,
-                        ["p_payment_method"] = paymentMethod,
-                        ["p_customer_name"] = customerName,
-                        ["p_discount_amount"] = discountAmount,
-                        ["p_discount_type"] = discountType,
-                        ["p_has_ingredients"] = product.HasIngredients,
-                        ["p_ingredient_updates"] = JsonSerializer.Serialize(ingredientUpdates)
-                    };
-
-                    var rpcResult = await _supabase.Rpc("record_sale_with_stock", rpcParams);
-                    if (rpcResult != null)
-                    {
-                        var content = rpcResult.Content;
-                        if (content != null && Guid.TryParse(content.Trim('"'), out var saleGuid))
-                            sale.Guid = saleGuid;
-                    }
-                }
-                catch
-                {
-                    // RPC not deployed yet — fall back to parallel approach
-                    if (product.HasIngredients)
-                    {
-                        var stockTasks = product.RequiredIngredients
-                            .Where(req => req.Ingredient != null)
-                            .Select(req => _supabase.From<Ingredient>().Upsert(req.Ingredient!));
-                        await Task.WhenAll(stockTasks);
-                    }
-                    else
-                    {
-                        var reqs = product.RequiredIngredients.ToList();
-                        product.RequiredIngredients = new();
-                        await _supabase.From<Product>().Upsert(product);
-                        product.RequiredIngredients = reqs;
-                    }
-
-                    var resp = await _supabase.From<Sale>().Insert(sale);
-                    var saved = resp.Models.FirstOrDefault();
-                    if (saved != null) sale.Guid = saved.Guid;
-                }
-            });
-
-            return sale;
+            await FlushPendingAsync();
         }
+
+        /// <summary>Sends queued carts to the server, oldest first. Safe to call any time.</summary>
+        public async Task FlushPendingAsync()
+        {
+            if (_pending.Count == 0 || !await _flushLock.WaitAsync(0)) return;
+            try
+            {
+                while (_pending.Count > 0)
+                {
+                    var p = _pending[0];
+                    var res = await _supabase.Rpc("record_cart_sale", new Dictionary<string, object>
+                    {
+                        ["p_transaction_id"] = p.TransactionId.ToString(),
+                        ["p_lines"] = p.Lines,
+                        ["p_stock"] = p.Stock
+                    });
+                    if (int.TryParse(res?.Content?.Trim('"'), out var no))
+                        foreach (var s in Sales.Where(s => s.TransactionId == p.TransactionId)) s.ReceiptNo = no;
+
+                    _pending.RemoveAt(0);
+                    await SavePendingAsync();
+                }
+                LastSyncError = null;
+                IsOffline = false;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Sale sync failed, will retry: {ex.Message}");
+                LastSyncError = ex.Message;
+                IsOffline = true;
+            }
+            finally
+            {
+                _flushLock.Release();
+                // ponytail: fixed 30s retry while anything is queued; add backoff if it ever matters
+                if (_pending.Count > 0) _retryTimer ??= new System.Threading.Timer(_ => _ = FlushPendingAsync(), null, 30_000, 30_000);
+                else { _retryTimer?.Dispose(); _retryTimer = null; }
+                if (_js != null) await SaveCacheAsync(_js);
+                NotifyStateChanged();
+            }
+        }
+
+        private string PendingKey => $"inv_pending_{_ownerGuid:D}";
+
+        private async Task SavePendingAsync()
+        {
+            if (_js == null) return;
+            try { await _js.InvokeVoidAsync("localStorage.setItem", PendingKey, JsonSerializer.Serialize(_pending)); }
+            catch (Exception ex) { Console.WriteLine($"SavePendingAsync error: {ex.Message}"); }
+        }
+
+        private async Task LoadPendingAsync()
+        {
+            if (_js == null) return;
+            try
+            {
+                var json = await _js.InvokeAsync<string?>("localStorage.getItem", PendingKey);
+                _pending = string.IsNullOrEmpty(json) ? new() : JsonSerializer.Deserialize<List<PendingCart>>(json) ?? new();
+            }
+            catch (Exception ex) { Console.WriteLine($"LoadPendingAsync error: {ex.Message}"); }
+        }
+
+        /// <summary>After a fresh server load, put still-unsynced carts back on top of it.</summary>
+        private void ReapplyPending()
+        {
+            foreach (var p in _pending)
+            {
+                if (Sales.Any(s => s.TransactionId == p.TransactionId)) continue;
+                var lines = JsonSerializer.Deserialize<List<LineDto>>(p.Lines, Snake) ?? new();
+                Sales.InsertRange(0, lines.Select(l => FromDto(l, p.TransactionId)));
+                ApplyStockLocally(JsonSerializer.Deserialize<List<StockDelta>>(p.Stock, Snake) ?? new());
+            }
+        }
+
+        private static LineDto ToDto(Sale s) => new(s.Guid, s.ProductId, s.ProductName, s.QuantitySold, s.UnitPrice,
+            s.TotalAmount, s.TaxAmount, s.ProfitAmount, s.Date, s.Note, s.PaymentMethod, s.CustomerName,
+            s.DiscountAmount, s.DiscountType, s.CashierName, s.RefundOf);
+
+        private Sale FromDto(LineDto l, Guid txId) => new()
+        {
+            Guid = l.Guid, OwnerId = _ownerGuid, TransactionId = txId, ProductId = l.ProductId, ProductName = l.ProductName,
+            QuantitySold = l.QuantitySold, UnitPrice = l.UnitPrice, TotalAmount = l.TotalAmount, TaxAmount = l.TaxAmount,
+            ProfitAmount = l.ProfitAmount, Date = l.Date, Note = l.Note, PaymentMethod = l.PaymentMethod,
+            CustomerName = l.CustomerName, DiscountAmount = l.DiscountAmount, DiscountType = l.DiscountType,
+            CashierName = l.CashierName, RefundOf = l.RefundOf
+        };
 
         public void NotifyStateChanged() => OnStateChanged?.Invoke();
 
@@ -405,7 +535,30 @@ namespace InventoryPlus.Services
 
         // ── Void Sale ──────────────────────────────────────────────────────────
 
-        public async Task VoidSaleAsync(Sale sale, IJSRuntime? js = null)
+        /// <summary>Voids every line of the receipt this sale belongs to.</summary>
+        public async Task VoidTransactionAsync(Sale any, IJSRuntime? js = null)
+        {
+            if (IsPendingSync(any)) throw new InvalidOperationException("This sale hasn't synced yet. Try again once you're back online.");
+            var lines = TransactionLines(any);
+            // Voiding restores stock; with returns in the mix that would count stock twice.
+            if (lines.Any(l => l.IsRefund || ReturnedQty(l) > 0))
+                throw new InvalidOperationException("This receipt has returns, so it can't be voided. Use Return instead.");
+            foreach (var line in lines.Where(l => !l.IsVoided))
+                await VoidSaleAsync(line, js);
+        }
+
+        /// <summary>Changes the payment method on every line of a receipt.</summary>
+        public async Task SetTransactionPaymentAsync(Sale any, string paymentMethod, IJSRuntime? js = null)
+        {
+            if (IsPendingSync(any)) throw new InvalidOperationException("This sale hasn't synced yet. Try again once you're back online.");
+            var lines = TransactionLines(any);
+            foreach (var l in lines) l.PaymentMethod = paymentMethod;
+            if (js != null) await SaveCacheAsync(js);
+            NotifyStateChanged();
+            await SyncSafeAsync(js, () => Task.WhenAll(lines.Select(l => _supabase.From<Sale>().Upsert(l))));
+        }
+
+        private async Task VoidSaleAsync(Sale sale, IJSRuntime? js = null)
         {
             if (sale.IsVoided) return;
 
@@ -481,14 +634,6 @@ namespace InventoryPlus.Services
             });
         }
 
-        public async Task UpdateSaleAsync(Sale sale, IJSRuntime? js = null)
-        {
-            if (js != null) await SaveCacheAsync(js);
-            NotifyStateChanged();
-
-            await SyncSafeAsync(js, () => _supabase.From<Sale>().Upsert(sale));
-        }
-
         // ── Background sync helper ─────────────────────────────────────────────
 
         /// <summary>
@@ -546,7 +691,9 @@ namespace InventoryPlus.Services
                         imageUrl = ExtractProductImagePath(p.ImageUrl) ?? p.ImageUrl,
                         isArchived = p.IsArchived,
                         hasIngredients = p.HasIngredients,
-                        stockCount = p.StockCount
+                        stockCount = p.StockCount,
+                        category = p.Category, showOnMenu = p.ShowOnMenu,
+                        barcode = p.Barcode, costPrice = p.CostPrice
                     }),
                     productIngredients = Products.SelectMany(p => p.RequiredIngredients).Select(pi => new
                     {
@@ -562,7 +709,9 @@ namespace InventoryPlus.Services
                         profitAmount = s.ProfitAmount, date = s.Date,
                         note = s.Note, paymentMethod = s.PaymentMethod,
                         isVoided = s.IsVoided, customerName = s.CustomerName,
-                        discountAmount = s.DiscountAmount, discountType = s.DiscountType
+                        discountAmount = s.DiscountAmount, discountType = s.DiscountType,
+                        transactionId = s.TransactionId, receiptNo = s.ReceiptNo, unitPrice = s.UnitPrice,
+                        cashierName = s.CashierName, refundOf = s.RefundOf
                     }),
                     opex = OpexItems.Select(o => new
                     {
@@ -628,6 +777,10 @@ namespace InventoryPlus.Services
                         IsArchived = e.GetProperty("isArchived").GetBoolean(),
                         HasIngredients = e.TryGetProperty("hasIngredients", out var hi) && hi.GetBoolean(),
                         StockCount = e.TryGetProperty("stockCount", out var sc) ? sc.GetDouble() : 0,
+                        Category = e.TryGetProperty("category", out var cat) ? cat.GetString() ?? "Other" : "Other",
+                        ShowOnMenu = !e.TryGetProperty("showOnMenu", out var som) || som.GetBoolean(),
+                        Barcode = e.TryGetProperty("barcode", out var bc) ? bc.GetString() ?? "" : "",
+                        CostPrice = e.TryGetProperty("costPrice", out var cp) ? cp.GetDouble() : 0,
                         RequiredIngredients = piList.Where(pi => pi.ProductId == g).ToList()
                     };
                     foreach (var pi in product.RequiredIngredients)
@@ -654,7 +807,12 @@ namespace InventoryPlus.Services
                     IsVoided = e.TryGetProperty("isVoided", out var iv) && iv.GetBoolean(),
                     CustomerName = e.TryGetProperty("customerName", out var cn) ? cn.GetString() ?? "" : "",
                     DiscountAmount = e.TryGetProperty("discountAmount", out var da) ? da.GetDouble() : 0,
-                    DiscountType = e.TryGetProperty("discountType", out var dt) ? dt.GetString() ?? "None" : "None"
+                    DiscountType = e.TryGetProperty("discountType", out var dt) ? dt.GetString() ?? "None" : "None",
+                    TransactionId = e.TryGetProperty("transactionId", out var tx) && tx.ValueKind == JsonValueKind.String ? tx.GetGuid() : null,
+                    ReceiptNo = e.TryGetProperty("receiptNo", out var rn) && rn.ValueKind == JsonValueKind.Number ? rn.GetInt32() : null,
+                    UnitPrice = e.TryGetProperty("unitPrice", out var up) && up.ValueKind == JsonValueKind.Number ? up.GetDouble() : null,
+                    CashierName = e.TryGetProperty("cashierName", out var cn2) ? cn2.GetString() ?? "" : "",
+                    RefundOf = e.TryGetProperty("refundOf", out var ro) && ro.ValueKind == JsonValueKind.String ? ro.GetGuid() : null
                 }).OrderByDescending(s => s.Date).ToList();
 
                 if (root.TryGetProperty("opex", out var opexEl))
